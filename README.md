@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Vanaheimr/MerkleMountainRange.RS/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanaheimr/MerkleMountainRange.RS/actions/workflows/ci.yml)
 [![Nightly](https://github.com/Vanaheimr/MerkleMountainRange.RS/actions/workflows/nightly.yml/badge.svg)](https://github.com/Vanaheimr/MerkleMountainRange.RS/actions/workflows/nightly.yml)
-[![Conformance CI](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml)
+[![Conformance CI](https://img.shields.io/github/actions/workflow/status/Vanaheimr/MMRConformanceTests/ci.yml?branch=master&label=Conformance%20CI)](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml)
 
 Append-only Merkle Mountain Range (MMR) library for tamper-evident append-only log files with ECDSA/EdDSA/Post-Quantum signatures, RFC 3161 trusted timestamping, and RFC 4998 long-term validation.
 
