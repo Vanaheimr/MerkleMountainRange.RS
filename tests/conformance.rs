@@ -11,23 +11,34 @@ use tempfile::TempDir;
 
 use vanaheimr_mmr::signing::algorithm::{HashAlgorithm, SignatureAlgorithm};
 use vanaheimr_mmr::signing::asn1::{
-    TAG_GENERALIZED_TIME, TAG_UTF8_STRING, der_algorithm_identifier, der_bit_string,
-    der_context_tag, der_integer_u64, der_octet_string, der_oid, der_sequence, der_set, der_wrap,
-    parse_der,
+    TAG_BIT_STRING, TAG_GENERALIZED_TIME, TAG_SEQUENCE, TAG_UTF8_STRING, decode_oid,
+    der_algorithm_identifier, der_bit_string, der_boolean, der_context_tag, der_integer_u64,
+    der_octet_string, der_oid, der_sequence, der_set, der_wrap, parse_der, validate_der_depth,
 };
+use vanaheimr_mmr::signing::rfc3161::extract_token_from_resp;
 use vanaheimr_mmr::{
     AppendOptions, ArchiveTimeStamp, ArchiveTimeStampChain, AsyncSecureLog, DefaultFrameFormat,
-    ErsVerifyOptions, EvidenceRecord, FileMmrStore, FrameFormat, InMemoryMmrStore,
+    ErsVerifyOptions, EvidenceRecord, FileMmrStore, FrameFormat, InMemoryMmrStore, LocalSigner,
     MerkleMountainRange, MmrError, MmrHasher, MmrPosition, ReplayProtectionStore,
-    RotatingSecureLog, RotatingSecureLogOptions, RotationPolicy, SecureLog, SecureLogOptions,
-    SegmentGenesisAnchor, Sha256MmrHasher, SignedSnapshot, Snapshot, SnapshotRecord,
-    SnapshotSigner, SnapshotVerifier, SoftwareLocalSigner, SoftwareLocalVerifier, VerifyOptions,
-    frame_format_by_id, register_frame_format,
+    Rfc3161TimestampClient, RotatingSecureLog, RotatingSecureLogOptions, RotationPolicy, SecureLog,
+    SecureLogOptions, SegmentGenesisAnchor, Sha256MmrHasher, SignedSnapshot, Snapshot,
+    SnapshotRecord, SnapshotSigner, SnapshotVerifier, SoftwareLocalSigner, SoftwareLocalVerifier,
+    VerifyOptions, decode_hybrid_signature, frame_format_by_id, register_frame_format,
+    validate_certificate_chain,
 };
 
 #[test]
-fn position_math_sanity() {
-    let cases = [(1, 0), (2, 0), (3, 1), (4, 0), (5, 0), (6, 1), (7, 2), (15, 3)];
+fn position_math_sanity_and_checked_arithmetic() {
+    let cases = [
+        (1, 0),
+        (2, 0),
+        (3, 1),
+        (4, 0),
+        (5, 0),
+        (6, 1),
+        (7, 2),
+        (15, 3),
+    ];
     for (pos, h) in cases {
         assert_eq!(MmrPosition::height(pos).unwrap(), h);
     }
@@ -45,6 +56,21 @@ fn position_math_sanity() {
     assert!(MmrPosition::is_valid_size(11));
     assert!(!MmrPosition::is_valid_size(12));
     assert_eq!(MmrPosition::largest_valid_size_at_or_below(14).unwrap(), 11);
+
+    // Checked overflow behavior near i64::MAX (zero panics / zero wraparound)
+    assert!(MmrPosition::leaf_count_to_size(i64::MAX).is_err());
+    assert!(MmrPosition::leaf_count_to_size((i64::MAX / 2) + 2).is_err());
+    assert!(MmrPosition::leaf_index_to_position(i64::MAX).is_err());
+    assert!(MmrPosition::sibling(1, 62).is_err());
+    assert!(MmrPosition::sibling(i64::MAX, 0).is_err());
+    assert!(MmrPosition::is_all_ones(i64::MAX));
+    assert_eq!(MmrPosition::height(i64::MAX).unwrap(), 62);
+    assert_eq!(MmrPosition::peaks(i64::MAX), vec![i64::MAX]);
+    assert!(MmrPosition::is_valid_size(i64::MAX));
+    assert_eq!(
+        MmrPosition::largest_valid_size_at_or_below(i64::MAX).unwrap(),
+        i64::MAX
+    );
 }
 
 #[test]
@@ -116,8 +142,12 @@ fn mmr_inclusion_consistency_and_rollup_recovery() {
         }
     }
 
-    // FileMmrStore incomplete rollup truncation
+    // FileMmrStore incomplete rollup truncation + read-only behavior
     let tmp = TempDir::new().unwrap();
+    let missing_file = tmp.path().join("does-not-exist.dat");
+    assert!(FileMmrStore::open_read_only(&missing_file, 32).is_err());
+    assert!(!missing_file.exists());
+
     let file = tmp.path().join("mmr.dat");
     let root3 = {
         let s = Box::new(FileMmrStore::open(&file, hasher.hash_size()).unwrap());
@@ -129,9 +159,16 @@ fn mmr_inclusion_consistency_and_rollup_recovery() {
         m.compute_root().unwrap()
     };
     {
+        // Append unrolled nodes (corrupt trailing data)
         let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
         f.write_all(&vec![0u8; hasher.hash_size() * 2]).unwrap();
     }
+    // Read-only open rejects unrecovered trailing data without mutating disk
+    let len_before = fs::metadata(&file).unwrap().len();
+    assert!(FileMmrStore::open_read_only(&file, hasher.hash_size()).is_err());
+    assert_eq!(fs::metadata(&file).unwrap().len(), len_before);
+
+    // Read-write open truncates back to valid size
     {
         let s = Box::new(FileMmrStore::open(&file, hasher.hash_size()).unwrap());
         let m = MerkleMountainRange::new(s, hasher.clone()).unwrap();
@@ -141,6 +178,16 @@ fn mmr_inclusion_consistency_and_rollup_recovery() {
         m.append(b"e-3").unwrap();
         assert_eq!(m.size(), 7);
         assert!(m.verify_internal_consistency().unwrap());
+    }
+
+    // Read-only open succeeds on clean file and rejects mutations
+    {
+        let ro = FileMmrStore::open_read_only(&file, hasher.hash_size()).unwrap();
+        assert!(ro.is_read_only());
+        assert_eq!(ro.size(), 7);
+        use vanaheimr_mmr::MmrStore;
+        assert!(ro.append(&[0u8; 32]).is_err());
+        assert!(ro.truncate(4).is_err());
     }
 }
 
@@ -173,18 +220,30 @@ impl FrameFormat for TestExtendedFormat {
 }
 
 #[test]
-fn secure_log_power_loss_legacy_replay_and_custom_format() {
+fn secure_log_power_loss_mid_payload_read_only_and_atomic_replay() {
+    // 0. Read-only open on missing dir must fail and NEVER create directory
+    let tmp_ro = TempDir::new().unwrap();
+    let missing_dir = tmp_ro.path().join("never-created");
+    assert!(SecureLog::open_read_only(&missing_dir, SecureLogOptions::default()).is_err());
+    assert!(!missing_dir.exists());
+
     // 1. Power-loss recovery reconciling mmr ahead of log.idx & pruning producers.idx
     let tmp = TempDir::new().unwrap();
     let root_at_3 = {
         let log = SecureLog::open(tmp.path()).unwrap();
         for i in 0..3 {
-            log.append_str(&format!("ok-{i}"), Some(&AppendOptions::with_producer("cp1", i)))
-                .unwrap();
+            log.append_str(
+                &format!("ok-{i}"),
+                Some(&AppendOptions::with_producer("cp1", i)),
+            )
+            .unwrap();
         }
         let r = log.compute_root().unwrap();
-        log.append_str("uncommitted-4", Some(&AppendOptions::with_producer("cp1", 3)))
-            .unwrap();
+        log.append_str(
+            "uncommitted-4",
+            Some(&AppendOptions::with_producer("cp1", 3)),
+        )
+        .unwrap();
         r
     };
     {
@@ -194,6 +253,8 @@ fn secure_log_power_loss_legacy_replay_and_custom_format() {
             .unwrap();
         idx.set_len(3 * 8 + 3).unwrap();
     }
+    // Read-only refuses unrecovered log
+    assert!(SecureLog::open_read_only(tmp.path(), SecureLogOptions::default()).is_err());
     {
         let rec = SecureLog::open(tmp.path()).unwrap();
         assert_eq!(rec.entry_count(), 3);
@@ -207,13 +268,72 @@ fn secure_log_power_loss_legacy_replay_and_custom_format() {
         assert!(rec.verify_entry(3).unwrap());
     }
 
+    // 1b. Mid-payload truncation recovery (header of entry 3 intact, payload truncated!)
+    let tmp_mid = TempDir::new().unwrap();
+    let root_mid_3 = {
+        let log = SecureLog::open(tmp_mid.path()).unwrap();
+        for i in 0..3 {
+            log.append_str(
+                &format!("full-entry-{i}"),
+                Some(&AppendOptions::with_producer("p-mid", i)),
+            )
+            .unwrap();
+        }
+        let r = log.compute_root().unwrap();
+        log.append_str(
+            "this-payload-will-be-truncated-in-the-middle-of-its-bytes",
+            Some(&AppendOptions::with_producer("p-mid", 3)),
+        )
+        .unwrap();
+        r
+    };
+    {
+        // Truncate last 20 bytes of log.dat so entry 3's 12-byte header is intact,
+        // but payload is incomplete!
+        let log_path = tmp_mid.path().join("log.dat");
+        let len = fs::metadata(&log_path).unwrap().len();
+        let f = fs::OpenOptions::new().write(true).open(&log_path).unwrap();
+        f.set_len(len - 20).unwrap();
+    }
+    {
+        // Read-only sees entry 3 fail verification without mutating disk
+        let ro = SecureLog::open_read_only(tmp_mid.path(), SecureLogOptions::default()).unwrap();
+        assert!(ro.is_read_only());
+        assert_eq!(ro.entry_count(), 4);
+        assert!(!ro.verify_entry(3).unwrap());
+        assert!(ro.append_str("nope", None).is_err());
+    }
+    {
+        // Read-write recovery MUST detect truncated payload and roll back to 3 entries
+        let rec = SecureLog::open(tmp_mid.path()).unwrap();
+        assert_eq!(rec.entry_count(), 3);
+        assert_eq!(rec.compute_root().unwrap(), root_mid_3);
+        assert!(rec.verify_internal_consistency().unwrap());
+        for i in 0..3 {
+            assert!(rec.verify_entry(i).unwrap());
+        }
+        // Producer seq 3 was pruned so retry succeeds as leaf 3
+        let retry = rec
+            .append_str(
+                "clean-retry-3",
+                Some(&AppendOptions::with_producer("p-mid", 3)),
+            )
+            .unwrap();
+        assert_eq!(retry.leaf_index, 3);
+        assert!(rec.verify_entry(3).unwrap());
+    }
+
     // 2. Legacy log without preamble
     let tmp_legacy = TempDir::new().unwrap();
     let hasher = Arc::new(Sha256MmrHasher);
     let payload0 = b"legacy-entry-0";
     let mut frame0 = vec![0u8; 12 + payload0.len()];
     DefaultFrameFormat
-        .encode_header(&mut frame0[..12], 1_700_000_000_000_000, payload0.len() as i32)
+        .encode_header(
+            &mut frame0[..12],
+            1_700_000_000_000_000,
+            payload0.len() as i32,
+        )
         .unwrap();
     frame0[12..].copy_from_slice(payload0);
     fs::write(tmp_legacy.path().join("log.dat"), &frame0).unwrap();
@@ -233,9 +353,10 @@ fn secure_log_power_loss_legacy_replay_and_custom_format() {
         assert!(log.verify_entry(1).unwrap());
     }
 
-    // 3. Bounded ReplayProtectionStore + compaction + tail truncation
+    // 3. Atomic ReplayProtectionStore compaction + pruning + tail truncation
     let tmp_rp = TempDir::new().unwrap();
     let rp_path = tmp_rp.path().join("producers.idx");
+    let rp_tmp = tmp_rp.path().join("producers.idx.tmp");
     {
         let rp = ReplayProtectionStore::open(&rp_path, 3).unwrap();
         for i in 0..10 {
@@ -246,7 +367,14 @@ fn secure_log_power_loss_legacy_replay_and_custom_format() {
         assert_eq!(rp.try_get("cp1", 7), Some(7));
         let before = fs::metadata(&rp_path).unwrap().len();
         rp.compact().unwrap();
+        assert!(
+            !rp_tmp.exists(),
+            "temp file must be atomically renamed away"
+        );
         assert!(fs::metadata(&rp_path).unwrap().len() < before);
+        // Verify adding after atomic rewrite works cleanly (file handle restored)
+        rp.add("cp1", 10, 10).unwrap();
+        assert_eq!(rp.try_get("cp1", 10), Some(10));
     }
     {
         let mut f = fs::OpenOptions::new().append(true).open(&rp_path).unwrap();
@@ -255,7 +383,7 @@ fn secure_log_power_loss_legacy_replay_and_custom_format() {
     {
         let rp = ReplayProtectionStore::open(&rp_path, 3).unwrap();
         assert_eq!(rp.count(), 3);
-        assert_eq!(rp.try_get("cp1", 8), Some(8));
+        assert_eq!(rp.try_get("cp1", 10), Some(10));
     }
 
     // 4. Custom FrameFormat registration & auto-detection
@@ -275,14 +403,15 @@ fn secure_log_power_loss_legacy_replay_and_custom_format() {
         log.append_str("custom-payload", None).unwrap();
     }
     {
-        let log = SecureLog::open(tmp_fmt.path()).unwrap();
+        let log = SecureLog::open_read_only(tmp_fmt.path(), SecureLogOptions::default()).unwrap();
         assert_eq!(log.frame_format().format_id(), 42);
         assert!(log.verify_entry(0).unwrap());
     }
 }
 
 #[test]
-fn rotating_secure_log_anchors_and_prunes() {
+fn rotating_secure_log_middle_deletion_pruning_bytes_and_rotate_now() {
+    // 1. Basic rotation, rotate_now(), and middle-segment deletion rejection
     let tmp = TempDir::new().unwrap();
     let sealed: Arc<Mutex<Vec<(i32, Snapshot)>>> = Arc::new(Mutex::new(Vec::new()));
     let sealed_cb = sealed.clone();
@@ -310,7 +439,9 @@ fn rotating_secure_log_anchors_and_prunes() {
         for i in 0..14 {
             rlog.append_str(&format!("charge-{i}"), None).unwrap();
         }
-        assert!(rlog.current_segment_id() >= 2);
+        let next_id = rlog.rotate_now().unwrap();
+        assert!(next_id >= 3);
+        rlog.append_str("after-rotate-now", None).unwrap();
         assert!(rlog.verify_chain().unwrap());
 
         let seg1 = rlog.open_segment(1).unwrap();
@@ -320,11 +451,12 @@ fn rotating_secure_log_anchors_and_prunes() {
         assert_eq!(anchor.previous_root, sealed_vec[0].1.root);
     }
 
-    // Tamper segment 0 -> verify_chain returns false
-    let seg0_log = tmp.path().join("seg-000000").join("log.dat");
-    let mut raw = fs::read(&seg0_log).unwrap();
-    *raw.last_mut().unwrap() ^= 0xff;
-    fs::write(&seg0_log, &raw).unwrap();
+    // Read-only verification succeeds without creating/mutating anything
+    assert!(RotatingSecureLog::verify_chain_read_only(tmp.path()).unwrap());
+
+    // Delete a MIDDLE segment (seg-000001) -> MUST return Ok(false)!
+    fs::remove_dir_all(tmp.path().join("seg-000001")).unwrap();
+    assert!(!RotatingSecureLog::verify_chain_read_only(tmp.path()).unwrap());
 
     let reopened = RotatingSecureLog::open(
         tmp.path(),
@@ -335,6 +467,56 @@ fn rotating_secure_log_anchors_and_prunes() {
     )
     .unwrap();
     assert!(!reopened.verify_chain().unwrap());
+
+    // verify_chain_read_only on nonexistent dir returns Err and does NOT create dir
+    let missing = tmp.path().join("does-not-exist-chain");
+    assert!(RotatingSecureLog::verify_chain_read_only(&missing).is_err());
+    assert!(!missing.exists());
+
+    // 2. max_retained_segments pruning (deletes oldest from front; chain remains contiguous & valid)
+    let tmp_prune = TempDir::new().unwrap();
+    let rlog_prune = RotatingSecureLog::open(
+        tmp_prune.path(),
+        RotatingSecureLogOptions {
+            policy: Some(RotationPolicy {
+                max_entries_per_segment: 3,
+                max_bytes_per_segment: 1024 * 1024,
+                max_retained_segments: Some(2),
+                max_replay_entries_per_segment: 100,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for i in 0..12 {
+        rlog_prune.append_str(&format!("prune-{i}"), None).unwrap();
+    }
+    let ids = rlog_prune.get_segment_ids();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[1], ids[0] + 1);
+    assert!(rlog_prune.verify_chain().unwrap());
+    assert!(RotatingSecureLog::verify_chain_read_only(tmp_prune.path()).unwrap());
+
+    // 3. max_bytes_per_segment rotation trigger
+    let tmp_bytes = TempDir::new().unwrap();
+    let rlog_bytes = RotatingSecureLog::open(
+        tmp_bytes.path(),
+        RotatingSecureLogOptions {
+            policy: Some(RotationPolicy {
+                max_entries_per_segment: 1000,
+                max_bytes_per_segment: 120,
+                max_retained_segments: None,
+                max_replay_entries_per_segment: 100,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for i in 0..6 {
+        rlog_bytes.append(&[b'A' + (i as u8); 40], None).unwrap();
+    }
+    assert!(rlog_bytes.current_segment_id() >= 2);
+    assert!(rlog_bytes.verify_chain().unwrap());
 }
 
 #[tokio::test]
@@ -360,13 +542,13 @@ async fn async_secure_log_batches_and_flushes() {
     assert_eq!(alog.entry_count(), 300);
     alog.close().await.unwrap();
 
-    let slog = SecureLog::open(tmp.path()).unwrap();
+    let slog = SecureLog::open_read_only(tmp.path(), SecureLogOptions::default()).unwrap();
     assert_eq!(slog.entry_count(), 300);
     assert_eq!(slog.compute_root().unwrap(), last_root);
 }
 
 #[tokio::test]
-async fn snapshot_record_and_all_14_signature_algorithms() {
+async fn snapshot_record_and_all_22_signature_algorithms() {
     // SnapshotRecord canonical ordering & truncation checks
     let mut a1 = BTreeMap::new();
     a1.insert("b".into(), "2".into());
@@ -389,7 +571,7 @@ async fn snapshot_record_and_all_14_signature_algorithms() {
         assert!(SnapshotRecord::parse_canonical(&canonical[..len]).is_err());
     }
 
-    // All 14 algorithms: generate -> PEM export -> reload from PEM -> sign -> serialize -> verify
+    // All 14 standalone + all 8 hybrid = 22 algorithms (including SlhDsaSha2_192s & SlhDsaSha2_256s)
     let all_algs = [
         SignatureAlgorithm::EcdsaP256Sha256,
         SignatureAlgorithm::EcdsaP384Sha384,
@@ -401,8 +583,18 @@ async fn snapshot_record_and_all_14_signature_algorithms() {
         SignatureAlgorithm::MlDsa87,
         SignatureAlgorithm::SlhDsaSha2_128s,
         SignatureAlgorithm::SlhDsaSha2_128f,
+        SignatureAlgorithm::SlhDsaSha2_192s,
         SignatureAlgorithm::SlhDsaSha2_192f,
+        SignatureAlgorithm::SlhDsaSha2_256s,
         SignatureAlgorithm::SlhDsaSha2_256f,
+        SignatureAlgorithm::HybridEd25519MlDsa44,
+        SignatureAlgorithm::HybridEcdsaP256MlDsa44,
+        SignatureAlgorithm::HybridEd25519MlDsa65,
+        SignatureAlgorithm::HybridEcdsaP384MlDsa65,
+        SignatureAlgorithm::HybridEd448MlDsa87,
+        SignatureAlgorithm::HybridEcdsaP521MlDsa87,
+        SignatureAlgorithm::HybridEd25519SlhDsaSha2_128f,
+        SignatureAlgorithm::HybridEcdsaP256SlhDsaSha2_128f,
     ];
 
     let snap = Snapshot {
@@ -416,14 +608,22 @@ async fn snapshot_record_and_all_14_signature_algorithms() {
         let priv_pem = signer.export_private_key_pem().unwrap();
         let pub_pem = signer.export_public_key_pem().unwrap();
 
+        // Auto-detect on PEM reload (both private and public)
         let reloaded = SoftwareLocalSigner::from_pkcs8_pem(&priv_pem, None).unwrap();
         assert_eq!(reloaded.algorithm(), alg);
+        let auto_verifier = SoftwareLocalVerifier::from_spki_pem(&pub_pem, None).unwrap();
+        assert_eq!(auto_verifier.algorithm(), alg);
 
         let ss = SnapshotSigner::new(&reloaded, None, HashAlgorithm::Sha256);
         let mut attrs = BTreeMap::new();
         attrs.insert("operator".into(), "alice".into());
         let signed = ss
-            .sign(&snap, "rs-test", Some(attrs), SnapshotRecord::HASH_ALG_SHA256)
+            .sign(
+                &snap,
+                "rs-test",
+                Some(attrs),
+                SnapshotRecord::HASH_ALG_SHA256,
+            )
             .await
             .unwrap();
 
@@ -437,12 +637,136 @@ async fn snapshot_record_and_all_14_signature_algorithms() {
         assert!(v.overall_valid(), "{alg:?} failed: {:?}", v.warnings);
 
         let mut bad = parsed.clone();
-        bad.local_signature[0] ^= 0xff;
-        assert!(!SnapshotVerifier::verify(&bad, &verifier, &VerifyOptions::default()).local_signature_valid);
+        let last = bad.local_signature.len() - 1;
+        bad.local_signature[last] ^= 0xff;
+        assert!(
+            !SnapshotVerifier::verify(&bad, &verifier, &VerifyOptions::default())
+                .local_signature_valid
+        );
     }
 }
 
-// ---- Mock RFC 3161 TSA for offline RFC 4998 tests ----
+#[test]
+fn hybrid_tamper_cross_algorithm_and_vhrsnap1_preservation() {
+    // 1. Hybrid component-specific tamper tests
+    let signer = SoftwareLocalSigner::generate(SignatureAlgorithm::HybridEd25519MlDsa65).unwrap();
+    let other_alg =
+        SoftwareLocalSigner::generate(SignatureAlgorithm::HybridEd25519MlDsa44).unwrap();
+    let standalone = SoftwareLocalSigner::generate(SignatureAlgorithm::Ed25519).unwrap();
+
+    let msg = b"hybrid-tamper-test-payload";
+    let sig = signer.sign(msg).unwrap();
+    let verifier = signer.to_verifier();
+    assert!(verifier.verify(msg, &sig));
+
+    let (c_sig, p_sig) = decode_hybrid_signature(&sig).unwrap();
+    assert!(!c_sig.is_empty() && !p_sig.is_empty());
+
+    // Flip classical signature byte -> must fail
+    let mut bad_classical = sig.clone();
+    bad_classical[12] ^= 0x01;
+    assert!(!verifier.verify(msg, &bad_classical));
+
+    // Flip PQC signature byte -> must fail
+    let mut bad_pqc = sig.clone();
+    let pqc_offset = 12 + c_sig.len() + 4;
+    bad_pqc[pqc_offset] ^= 0x01;
+    assert!(!verifier.verify(msg, &bad_pqc));
+
+    // Trailing byte -> must fail
+    let mut trailing = sig.clone();
+    trailing.push(0x00);
+    assert!(decode_hybrid_signature(&trailing).is_err());
+    assert!(!verifier.verify(msg, &trailing));
+
+    // Cross-algorithm rejection
+    assert!(!other_alg.to_verifier().verify(msg, &sig));
+    assert!(!standalone.to_verifier().verify(msg, &sig));
+
+    // 2. VHRSNAP1 raw_record_bytes preservation & OID mismatch rejection
+    let mut v1_bytes = Vec::new();
+    v1_bytes.extend_from_slice(b"VHRSNAP1");
+    v1_bytes.extend_from_slice(&7i64.to_be_bytes()); // mmr_size
+    v1_bytes.extend_from_slice(&4i64.to_be_bytes()); // leaf_count
+    v1_bytes.extend_from_slice(&1i32.to_be_bytes()); // SHA-256
+    v1_bytes.extend_from_slice(&32i32.to_be_bytes());
+    v1_bytes.extend_from_slice(&[0x33u8; 32]); // root
+    v1_bytes.extend_from_slice(&1_700_000_000_000i64.to_be_bytes()); // created_at ms
+    v1_bytes.extend_from_slice(&4i32.to_be_bytes());
+    v1_bytes.extend_from_slice(&[1, 2, 3, 4]); // nonce
+    let sid = b"legacy-v1-signer";
+    v1_bytes.extend_from_slice(&(sid.len() as i32).to_be_bytes());
+    v1_bytes.extend_from_slice(sid);
+
+    let v1_sig = standalone.sign(&v1_bytes).unwrap();
+    let v1_signed = SignedSnapshot {
+        record: SnapshotRecord::parse_canonical(&v1_bytes).unwrap(),
+        raw_record_bytes: v1_bytes.clone(),
+        rfc3161_token: None,
+        local_signature_algorithm_oid: standalone.algorithm_oid().to_string(),
+        local_signature: v1_sig,
+        signer_certificate_der: None,
+    };
+
+    let wire = v1_signed.serialize().unwrap();
+    let parsed = SignedSnapshot::parse(&wire).unwrap();
+    assert_eq!(&parsed.raw_record_bytes[..8], b"VHRSNAP1");
+    assert_eq!(parsed.raw_record_bytes, v1_bytes);
+
+    let v = SnapshotVerifier::verify(
+        &parsed,
+        standalone.to_verifier().as_ref(),
+        &VerifyOptions::default(),
+    );
+    assert!(
+        v.overall_valid(),
+        "VHRSNAP1 verify failed: {:?}",
+        v.warnings
+    );
+
+    // OID mismatch MUST fail verification (not warn-only!)
+    let mut wrong_oid = parsed.clone();
+    wrong_oid.local_signature_algorithm_oid = SignatureAlgorithm::Ed448.oid().to_string();
+    let v_bad_oid = SnapshotVerifier::verify(
+        &wrong_oid,
+        standalone.to_verifier().as_ref(),
+        &VerifyOptions::default(),
+    );
+    assert!(!v_bad_oid.local_signature_valid);
+    assert!(!v_bad_oid.overall_valid());
+
+    // check_revocation MUST fail closed
+    let v_rev = SnapshotVerifier::verify(
+        &parsed,
+        standalone.to_verifier().as_ref(),
+        &VerifyOptions {
+            check_revocation: true,
+            ..Default::default()
+        },
+    );
+    assert!(!v_rev.overall_valid());
+}
+
+#[test]
+fn asn1_high_arc_oid_and_max_depth() {
+    // ITU-T X.690: 2.x where x >= 48 requires base-128 multi-byte first subidentifier
+    for oid in ["2.48", "2.48.1.2", "2.999.1.2.3.4", "1.3.6.1.4.1.62850.1.8"] {
+        let der = der_oid(oid).unwrap();
+        let node = parse_der(&der).unwrap();
+        assert_eq!(decode_oid(node.content).unwrap(), oid);
+    }
+    assert!(der_oid("3.1.2").is_err());
+    assert!(der_oid("1.40.1").is_err());
+
+    // Nesting depth > 64 rejected cleanly
+    let mut nested = der_integer_u64(1);
+    for _ in 0..70 {
+        nested = der_wrap(TAG_SEQUENCE, &nested);
+    }
+    assert!(validate_der_depth(&nested).is_err());
+}
+
+// ---- Mock RFC 3161 TSA for offline RFC 3161 / X.509 / RFC 4998 tests ----
 
 fn encode_gen_time(dt: DateTime<Utc>) -> Vec<u8> {
     let s = dt.format("%Y%m%d%H%M%SZ").to_string();
@@ -459,8 +783,23 @@ struct MockTsa {
 
 impl MockTsa {
     fn create(cn: &str, not_before: DateTime<Utc>, not_after: DateTime<Utc>) -> Self {
+        Self::create_with_eku(cn, not_before, not_after, true, false)
+    }
+
+    fn create_with_eku(
+        cn: &str,
+        not_before: DateTime<Utc>,
+        not_after: DateTime<Utc>,
+        include_tsa_eku: bool,
+        include_unknown_critical_ext: bool,
+    ) -> Self {
         let key = p256::ecdsa::SigningKey::generate();
-        let spki_der = key.verifying_key().to_public_key_der().unwrap().as_bytes().to_vec();
+        let spki_der = key
+            .verifying_key()
+            .to_public_key_der()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
         let cert_serial = 12345u64;
 
         let rdn = der_set(&[der_sequence(&[
@@ -470,6 +809,34 @@ impl MockTsa {
         let name = der_sequence(&[rdn]);
         let sig_alg = der_algorithm_identifier("1.2.840.10045.4.3.2", false).unwrap();
         let validity = der_sequence(&[encode_gen_time(not_before), encode_gen_time(not_after)]);
+
+        let mut exts = vec![
+            der_sequence(&[
+                der_oid("2.5.29.19").unwrap(), // BasicConstraints CA:FALSE
+                der_boolean(true),
+                der_octet_string(&der_sequence(&[])),
+            ]),
+            der_sequence(&[
+                der_oid("2.5.29.15").unwrap(), // KeyUsage digitalSignature
+                der_boolean(true),
+                der_octet_string(&der_wrap(TAG_BIT_STRING, &[7, 0x80])),
+            ]),
+        ];
+        if include_tsa_eku {
+            exts.push(der_sequence(&[
+                der_oid("2.5.29.37").unwrap(), // ExtendedKeyUsage id-kp-timeStamping
+                der_boolean(true),
+                der_octet_string(&der_sequence(&[der_oid("1.3.6.1.5.5.7.3.8").unwrap()])),
+            ]));
+        }
+        if include_unknown_critical_ext {
+            exts.push(der_sequence(&[
+                der_oid("1.3.6.1.4.1.99999.99").unwrap(),
+                der_boolean(true),
+                der_octet_string(&[0x05, 0x00]),
+            ]));
+        }
+
         let tbs = der_sequence(&[
             der_context_tag(0, true, &der_integer_u64(2)),
             der_integer_u64(cert_serial),
@@ -478,6 +845,7 @@ impl MockTsa {
             validity,
             name.clone(),
             spki_der,
+            der_context_tag(3, true, &der_sequence(&exts)),
         ]);
         let sig: p256::ecdsa::DerSignature = key.sign(&tbs);
         let cert_der = der_sequence(&[tbs, sig_alg, der_bit_string(sig.as_bytes())]);
@@ -491,14 +859,36 @@ impl MockTsa {
         }
     }
 
-    fn issue_for_data(&mut self, data: &[u8], alg: HashAlgorithm, gen_time: DateTime<Utc>) -> Vec<u8> {
+    fn issue_for_data(
+        &mut self,
+        data: &[u8],
+        alg: HashAlgorithm,
+        gen_time: DateTime<Utc>,
+    ) -> Vec<u8> {
         self.issue_for_hash(&alg.hash(data), alg, gen_time)
     }
 
-    fn issue_for_hash(&mut self, hash: &[u8], alg: HashAlgorithm, gen_time: DateTime<Utc>) -> Vec<u8> {
+    fn issue_for_hash(
+        &mut self,
+        hash: &[u8],
+        alg: HashAlgorithm,
+        gen_time: DateTime<Utc>,
+    ) -> Vec<u8> {
+        self.issue_custom(hash, alg, gen_time, true, true, None)
+    }
+
+    fn issue_custom(
+        &mut self,
+        hash: &[u8],
+        alg: HashAlgorithm,
+        gen_time: DateTime<Utc>,
+        include_content_type: bool,
+        match_serial: bool,
+        nonce: Option<u64>,
+    ) -> Vec<u8> {
         let serial = self.next_serial;
         self.next_serial += 1;
-        let tst_info = der_sequence(&[
+        let mut tst_fields = vec![
             der_integer_u64(1),
             der_oid("1.2.3.4.5.6.7").unwrap(),
             der_sequence(&[
@@ -507,24 +897,36 @@ impl MockTsa {
             ]),
             der_integer_u64(serial),
             encode_gen_time(gen_time),
-        ]);
+        ];
+        if let Some(n) = nonce {
+            tst_fields.push(der_integer_u64(n));
+        }
+        let tst_info = der_sequence(&tst_fields);
 
         let tst_digest = HashAlgorithm::Sha256.hash(&tst_info);
-        let attr_ct = der_sequence(&[
-            der_oid("1.2.840.113549.1.9.3").unwrap(),
-            der_set(&[der_oid("1.2.840.113549.1.9.16.1.4").unwrap()]),
-        ]);
-        let attr_md = der_sequence(&[
+        let mut attrs = Vec::new();
+        if include_content_type {
+            attrs.push(der_sequence(&[
+                der_oid("1.2.840.113549.1.9.3").unwrap(),
+                der_set(&[der_oid("1.2.840.113549.1.9.16.1.4").unwrap()]),
+            ]));
+        }
+        attrs.push(der_sequence(&[
             der_oid("1.2.840.113549.1.9.4").unwrap(),
             der_set(&[der_octet_string(&tst_digest)]),
-        ]);
-        let signed_attrs_set = der_set(&[attr_ct, attr_md]);
+        ]));
+        let signed_attrs_set = der_set(&attrs);
         let signed_attrs_content = parse_der(&signed_attrs_set).unwrap().content.to_vec();
         let sig: p256::ecdsa::DerSignature = self.key.sign(&signed_attrs_set);
 
+        let sid_serial = if match_serial {
+            self.cert_serial
+        } else {
+            self.cert_serial + 999
+        };
         let signer_info = der_sequence(&[
             der_integer_u64(1),
-            der_sequence(&[self.issuer_der.clone(), der_integer_u64(self.cert_serial)]),
+            der_sequence(&[self.issuer_der.clone(), der_integer_u64(sid_serial)]),
             der_algorithm_identifier(HashAlgorithm::Sha256.oid(), false).unwrap(),
             der_context_tag(0, true, &signed_attrs_content),
             der_algorithm_identifier("1.2.840.10045.4.3.2", false).unwrap(),
@@ -550,13 +952,125 @@ impl MockTsa {
 }
 
 #[test]
-fn rfc4998_full_lifecycle_and_tamper_detection() {
+fn rfc3161_and_x509_strictness_checks() {
     let now = Utc::now();
-    let mut tsa1 = MockTsa::create("Mock TSA 1", now - Duration::days(10), now + Duration::days(30));
-    let mut tsa2 = MockTsa::create("Mock TSA 2", now - Duration::days(5), now + Duration::days(60));
+    let mut tsa_ok = MockTsa::create(
+        "Good TSA",
+        now - Duration::days(1),
+        now + Duration::days(30),
+    );
+    let mut tsa_no_eku = MockTsa::create_with_eku(
+        "No EKU TSA",
+        now - Duration::days(1),
+        now + Duration::days(30),
+        false,
+        false,
+    );
+    let tsa_crit_ext = MockTsa::create_with_eku(
+        "Unknown Crit Ext",
+        now - Duration::days(1),
+        now + Duration::days(30),
+        true,
+        true,
+    );
+
+    let data = b"rfc3161-strict-test";
+    let h = HashAlgorithm::Sha256.hash(data);
+
+    // 1. Omitted nonce in TimeStampResp MUST be rejected
+    let tok_no_nonce = tsa_ok.issue_custom(&h, HashAlgorithm::Sha256, now, true, true, None);
+    let resp_no_nonce = der_sequence(&[der_sequence(&[der_integer_u64(0)]), tok_no_nonce]);
+    assert!(extract_token_from_resp(&resp_no_nonce, &[1, 2, 3, 4, 5, 6, 7, 8]).is_err());
+
+    // Matching nonce succeeds
+    let tok_with_nonce = tsa_ok.issue_custom(&h, HashAlgorithm::Sha256, now, true, true, Some(42));
+    let resp_ok = der_sequence(&[der_sequence(&[der_integer_u64(0)]), tok_with_nonce]);
+    assert!(extract_token_from_resp(&resp_ok, &[42]).is_ok());
+
+    // 2. Missing CMS contentType attribute MUST fail
+    let tok_no_ct = tsa_ok.issue_custom(&h, HashAlgorithm::Sha256, now, false, true, None);
+    let res_no_ct = Rfc3161TimestampClient::verify_token(&tok_no_ct, data, None, None, None);
+    assert!(!res_no_ct.valid);
+
+    // 3. Unmatched signer serial MUST fail (no blind fallback to certs[0])
+    let tok_bad_sid = tsa_ok.issue_custom(&h, HashAlgorithm::Sha256, now, true, false, None);
+    let res_bad_sid = Rfc3161TimestampClient::verify_token(&tok_bad_sid, data, None, None, None);
+    assert!(!res_bad_sid.valid);
+
+    // 4. TSA cert without id-kp-timeStamping EKU MUST fail when trust anchor is validated
+    let tok_no_eku = tsa_no_eku.issue_for_data(data, HashAlgorithm::Sha256, now);
+    let anchors = vec![tsa_no_eku.cert_der.clone()];
+    let res_no_eku =
+        Rfc3161TimestampClient::verify_token(&tok_no_eku, data, None, Some(&anchors), None);
+    assert!(!res_no_eku.valid);
+
+    // 5. Certificate with unrecognized critical extension MUST fail chain validation
+    let mut warnings = Vec::new();
+    assert!(!validate_certificate_chain(
+        &tsa_crit_ext.cert_der,
+        now,
+        std::slice::from_ref(&tsa_crit_ext.cert_der),
+        &[],
+        &mut warnings
+    ));
+}
+
+#[test]
+fn rfc4998_full_lifecycle_passthrough_and_tamper_detection() {
+    let now = Utc::now();
+    let mut tsa1 = MockTsa::create(
+        "Mock TSA 1",
+        now - Duration::days(10),
+        now + Duration::days(30),
+    );
+    let mut tsa2 = MockTsa::create(
+        "Mock TSA 2",
+        now - Duration::days(5),
+        now + Duration::days(60),
+    );
 
     let data = b"canonical-snapshot-payload-v2";
     let tst0 = tsa1.issue_for_data(data, HashAlgorithm::Sha256, now - Duration::minutes(30));
+
+    // RFC 4998 §4.2: 1-element PartialHashtree[0] = [h_data] MUST pass h_data through unchanged
+    let h_data = HashAlgorithm::Sha256.hash(data);
+    let er_single = EvidenceRecord::new(
+        vec![ArchiveTimeStampChain {
+            archive_time_stamps: vec![ArchiveTimeStamp {
+                time_stamp_token: tst0.clone(),
+                digest_algorithm_oid: Some(HashAlgorithm::Sha256.oid().into()),
+                reduced_hashtree: Some(vec![vec![h_data]]),
+            }],
+        }],
+        vec![HashAlgorithm::Sha256.oid().into()],
+    )
+    .unwrap();
+    let opts = ErsVerifyOptions {
+        trust_anchors_der: vec![tsa1.cert_der.clone(), tsa2.cert_der.clone()],
+        ..Default::default()
+    };
+    let (ok_single, det_single) = er_single.verify(data, &opts);
+    assert!(
+        ok_single,
+        "1-element PartialHashtree[0] pass-through failed: {det_single:?}"
+    );
+
+    // Per-chain digest algorithm mismatch rejected
+    assert!(
+        EvidenceRecord::new(
+            vec![ArchiveTimeStampChain {
+                archive_time_stamps: vec![ArchiveTimeStamp {
+                    time_stamp_token: tst0.clone(),
+                    digest_algorithm_oid: Some(HashAlgorithm::Sha512.oid().into()),
+                    reduced_hashtree: None,
+                }],
+            }],
+            vec![HashAlgorithm::Sha256.oid().into()],
+        )
+        .is_err()
+    );
+
+    // Full multi-chain lifecycle
     let er = EvidenceRecord::new(
         vec![ArchiveTimeStampChain {
             archive_time_stamps: vec![ArchiveTimeStamp {
@@ -574,23 +1088,40 @@ fn rfc4998_full_lifecycle_and_tamper_detection() {
     let er = er.append_timestamp_renewal(tst1).unwrap();
 
     // §5.2 hash-tree renewal to SHA-512
-    let (root1, tree1) = er.prepare_hash_tree_renewal(data, HashAlgorithm::Sha512).unwrap();
+    let (root1, tree1) = er
+        .prepare_hash_tree_renewal(data, HashAlgorithm::Sha512)
+        .unwrap();
     let tst2 = tsa2.issue_for_hash(&root1, HashAlgorithm::Sha512, now - Duration::minutes(10));
-    let er = er.append_hash_tree_renewal(tst2, HashAlgorithm::Sha512, tree1).unwrap();
+    let er = er
+        .append_hash_tree_renewal(tst2, HashAlgorithm::Sha512, tree1)
+        .unwrap();
 
     // Second §5.2 renewal to SHA-384
-    let (root2, tree2) = er.prepare_hash_tree_renewal(data, HashAlgorithm::Sha384).unwrap();
+    let (root2, tree2) = er
+        .prepare_hash_tree_renewal(data, HashAlgorithm::Sha384)
+        .unwrap();
     let tst3 = tsa2.issue_for_hash(&root2, HashAlgorithm::Sha384, now - Duration::minutes(5));
-    let er = er.append_hash_tree_renewal(tst3, HashAlgorithm::Sha384, tree2).unwrap();
+    let er = er
+        .append_hash_tree_renewal(tst3, HashAlgorithm::Sha384, tree2)
+        .unwrap();
 
-    let decoded = EvidenceRecord::decode(&er.encode().unwrap()).unwrap();
-    let opts = ErsVerifyOptions {
-        trust_anchors_der: vec![tsa1.cert_der.clone(), tsa2.cert_der.clone()],
-        extra_candidates_der: Vec::new(),
-    };
+    let encoded = er.encode().unwrap();
+    // Trailing DER bytes rejected
+    let mut with_trailing = encoded.clone();
+    with_trailing.push(0x00);
+    assert!(EvidenceRecord::decode(&with_trailing).is_err());
+
+    let decoded = EvidenceRecord::decode(&encoded).unwrap();
     let (ok, details) = decoded.verify(data, &opts);
     assert!(ok, "ERS verify failed: {details:?}");
     assert_eq!(details.len(), 4);
+
+    // check_revocation fails closed
+    let rev_opts = ErsVerifyOptions {
+        check_revocation: true,
+        ..opts.clone()
+    };
+    assert!(!decoded.verify(data, &rev_opts).0);
 
     // Tampered original data fails
     let mut bad_data = data.to_vec();

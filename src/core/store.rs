@@ -108,11 +108,12 @@ struct FileState {
 }
 
 /// Persistent, append-only file-backed store.
-/// Layout: [magic 8B "VHRMMR01"][version 4B BE][hashSize 4B BE] followed by flat hashes.
-/// Truncated trailing hashes or incomplete peak rollups are truncated on open.
+/// Layout: `[magic 8B "VHRMMR01"][version 4B BE][hashSize 4B BE]` followed by flat hashes.
+/// Truncated trailing hashes or incomplete peak rollups are truncated on open in read-write mode.
 pub struct FileMmrStore {
     hash_size: usize,
     path: PathBuf,
+    read_only: bool,
     state: Mutex<FileState>,
 }
 
@@ -126,6 +127,7 @@ impl FileMmrStore {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&path_buf)?;
 
         let file_len = file.metadata()?.len();
@@ -140,47 +142,16 @@ impl FileMmrStore {
             return Ok(Self {
                 hash_size,
                 path: path_buf,
+                read_only: false,
                 state: Mutex::new(FileState { file, size: 0 }),
             });
         }
 
-        if file_len < MMR_HEADER_SIZE {
-            return Err(MmrError::InvalidData(format!(
-                "File '{}' too small for MMR header.",
-                path_buf.display()
-            )));
-        }
-
-        let mut header_buf = [0u8; 16];
-        file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut header_buf)?;
-        if &header_buf[..8] != MMR_MAGIC {
-            return Err(MmrError::InvalidData(format!(
-                "File '{}' has bad magic.",
-                path_buf.display()
-            )));
-        }
-
-        let version = i32::from_be_bytes(header_buf[8..12].try_into().unwrap());
-        let stored_hash_size = i32::from_be_bytes(header_buf[12..16].try_into().unwrap());
-        if version != MMR_VERSION {
-            return Err(MmrError::InvalidData(format!(
-                "Unsupported MMR file version {version}."
-            )));
-        }
-        if stored_hash_size != hash_size as i32 {
-            return Err(MmrError::InvalidData(format!(
-                "Hash size mismatch: stored {stored_hash_size}, requested {hash_size}."
-            )));
-        }
-
-        let body_len = file_len - MMR_HEADER_SIZE;
-        let hs = hash_size as u64;
-        let mut count = (body_len / hs) as i64;
-        let extra = body_len % hs;
-        let valid_count = MmrPosition::largest_valid_size_at_or_below(count)?;
+        let (mut count, extra, valid_count) =
+            validate_existing_header(&mut file, &path_buf, file_len, hash_size)?;
 
         if extra != 0 || valid_count != count {
+            let hs = hash_size as u64;
             file.set_len(MMR_HEADER_SIZE + (valid_count as u64) * hs)?;
             file.sync_data()?;
             count = valid_count;
@@ -189,6 +160,34 @@ impl FileMmrStore {
         Ok(Self {
             hash_size,
             path: path_buf,
+            read_only: false,
+            state: Mutex::new(FileState { file, size: count }),
+        })
+    }
+
+    /// Opens an existing `mmr.dat` strictly read-only. Never creates or truncates the file.
+    pub fn open_read_only<P: AsRef<Path>>(path: P, expected_hash_size: usize) -> Result<Self> {
+        if expected_hash_size == 0 {
+            return Err(MmrError::OutOfRange("Hash size must be positive.".into()));
+        }
+        let path_buf = path.as_ref().to_path_buf();
+        let mut file = File::open(&path_buf)?;
+        let file_len = file.metadata()?.len();
+
+        let (count, extra, valid_count) =
+            validate_existing_header(&mut file, &path_buf, file_len, expected_hash_size)?;
+
+        if extra != 0 || valid_count != count {
+            return Err(MmrError::InvalidData(format!(
+                "MMR file '{}' has unrecovered trailing data ({extra} extra bytes, size {count} vs valid {valid_count}).",
+                path_buf.display()
+            )));
+        }
+
+        Ok(Self {
+            hash_size: expected_hash_size,
+            path: path_buf,
+            read_only: true,
             state: Mutex::new(FileState { file, size: count }),
         })
     }
@@ -196,6 +195,54 @@ impl FileMmrStore {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+}
+
+fn validate_existing_header(
+    file: &mut File,
+    path: &Path,
+    file_len: u64,
+    expected_hash_size: usize,
+) -> Result<(i64, u64, i64)> {
+    if file_len < MMR_HEADER_SIZE {
+        return Err(MmrError::InvalidData(format!(
+            "File '{}' too small for MMR header.",
+            path.display()
+        )));
+    }
+
+    let mut header_buf = [0u8; 16];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut header_buf)?;
+    if &header_buf[..8] != MMR_MAGIC {
+        return Err(MmrError::InvalidData(format!(
+            "File '{}' has bad magic.",
+            path.display()
+        )));
+    }
+
+    let version = i32::from_be_bytes(header_buf[8..12].try_into().unwrap());
+    let stored_hash_size = i32::from_be_bytes(header_buf[12..16].try_into().unwrap());
+    if version != MMR_VERSION {
+        return Err(MmrError::InvalidData(format!(
+            "Unsupported MMR file version {version}."
+        )));
+    }
+    if stored_hash_size != expected_hash_size as i32 {
+        return Err(MmrError::InvalidData(format!(
+            "Hash size mismatch: stored {stored_hash_size}, requested {expected_hash_size}."
+        )));
+    }
+
+    let body_len = file_len - MMR_HEADER_SIZE;
+    let hs = expected_hash_size as u64;
+    let count = (body_len / hs) as i64;
+    let extra = body_len % hs;
+    let valid_count = MmrPosition::largest_valid_size_at_or_below(count)?;
+    Ok((count, extra, valid_count))
 }
 
 impl MmrStore for FileMmrStore {
@@ -208,6 +255,11 @@ impl MmrStore for FileMmrStore {
     }
 
     fn append(&self, hash: &[u8]) -> Result<()> {
+        if self.read_only {
+            return Err(MmrError::NotSupported(
+                "FileMmrStore is opened read-only.".into(),
+            ));
+        }
         if hash.len() != self.hash_size {
             return Err(MmrError::InvalidArgument(format!(
                 "Expected {} bytes, got {}.",
@@ -247,12 +299,20 @@ impl MmrStore for FileMmrStore {
     }
 
     fn flush(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
         let st = self.state.lock().unwrap();
         st.file.sync_data()?;
         Ok(())
     }
 
     fn truncate(&self, new_size: i64) -> Result<()> {
+        if self.read_only {
+            return Err(MmrError::NotSupported(
+                "FileMmrStore is opened read-only.".into(),
+            ));
+        }
         if new_size < 0 || !MmrPosition::is_valid_size(new_size) {
             return Err(MmrError::OutOfRange(format!(
                 "Truncate target {new_size} must be a non-negative valid MMR size."
@@ -278,7 +338,9 @@ impl MmrStore for FileMmrStore {
 
 impl Drop for FileMmrStore {
     fn drop(&mut self) {
-        if let Ok(st) = self.state.get_mut() {
+        if !self.read_only
+            && let Ok(st) = self.state.get_mut()
+        {
             let _ = st.file.sync_data();
         }
     }

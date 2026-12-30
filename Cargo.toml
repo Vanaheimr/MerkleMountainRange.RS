@@ -2,11 +2,21 @@
 name = "vanaheimr-mmr"
 version = "1.0.0"
 edition = "2024"
+rust-version = "1.88"
 license = "Apache-2.0"
 authors = ["GraphDefined GmbH"]
-description = "Append-only Merkle Mountain Range (MMR) library and CLI for tamper-evident logs with crash recovery, segment rotation, ECDSA/EdDSA/PQC snapshot signing, RFC 3161 timestamping, and RFC 4998 Evidence Records."
+repository = "https://github.com/Vanaheimr/MerkleMountainRange.RS"
+readme = "README.md"
+description = "Append-only Merkle Mountain Range (MMR) library and CLI for tamper-evident logs with crash recovery, segment rotation, ECDSA/EdDSA/PQC/Hybrid snapshot signing, RFC 3161 timestamping, and RFC 4998 Evidence Records."
 keywords = ["mmr", "merkle", "audit-log", "pqc", "rfc4998"]
 categories = ["cryptography", "data-structures"]
+
+[features]
+default = ["full"]
+full = ["async", "http", "cli"]
+async = ["dep:tokio"]
+http = ["dep:reqwest", "async"]
+cli = ["async", "http", "dep:serde", "dep:serde_json"]
 
 [lib]
 name = "vanaheimr_mmr"
@@ -15,15 +25,17 @@ path = "src/lib.rs"
 [[bin]]
 name = "vmmr"
 path = "src/bin/vmmr.rs"
+required-features = ["cli"]
 
 [dependencies]
 thiserror = "2.0"
 subtle = "2.6"
+zeroize = "1"
 hex = "0.4"
 base64 = "0.23"
-chrono = { version = "0.4", features = ["serde"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+chrono = "0.4"
+serde = { version = "1.0", features = ["derive"], optional = true }
+serde_json = { version = "1.0", optional = true }
 sha2 = "0.11"
 sha3 = "0.12"
 p256 = { version = "0.14", features = ["ecdsa", "pem", "pkcs8", "getrandom"] }
@@ -40,8 +52,8 @@ signature = "3.0"
 getrandom = "0.4"
 rand_core = "0.10"
 x509-parser = "0.18"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"

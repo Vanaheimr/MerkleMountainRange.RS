@@ -1,5 +1,8 @@
 use crate::error::{MmrError, Result};
 
+/// Maximum node height representable in signed 64-bit MMR positions (`2^63 - 1` nodes).
+const MAX_HEIGHT: u32 = 62;
+
 /// Pure position math for 1-based canonical MMR indexing.
 pub struct MmrPosition;
 
@@ -12,29 +15,25 @@ impl MmrPosition {
             )));
         }
 
-        let mut p = position;
-        while !Self::is_all_ones(p) {
-            let bits = Self::bit_length(p);
-            let jump = (1i64 << (bits - 1)) - 1;
+        let mut p = position as u64;
+        while !is_all_ones_u64(p) {
+            let bits = bit_length_u64(p);
+            let jump = (1u64 << (bits - 1)) - 1;
             p -= jump;
         }
-        Ok(Self::bit_length(p) - 1)
+        Ok(bit_length_u64(p) - 1)
     }
 
     /// True when `n` has the form 2^k - 1 (`n > 0`).
     #[inline]
     pub fn is_all_ones(n: i64) -> bool {
-        n > 0 && ((n + 1) & n) == 0
+        n > 0 && is_all_ones_u64(n as u64)
     }
 
     /// Number of significant bits in `n` (0 if `n <= 0`).
     #[inline]
     pub fn bit_length(n: i64) -> u32 {
-        if n <= 0 {
-            0
-        } else {
-            64 - (n as u64).leading_zeros()
-        }
+        if n <= 0 { 0 } else { bit_length_u64(n as u64) }
     }
 
     /// Returns the MMR size (total node count) for the given leaf count.
@@ -47,7 +46,10 @@ impl MmrPosition {
         if leaf_count == 0 {
             return Ok(0);
         }
-        Ok(2 * leaf_count - (leaf_count as u64).count_ones() as i64)
+        let sz_u128 = (leaf_count as u128) * 2 - (leaf_count as u64).count_ones() as u128;
+        i64::try_from(sz_u128).map_err(|_| {
+            MmrError::OutOfRange(format!("leaf_count {leaf_count} overflows i64 MMR size"))
+        })
     }
 
     /// Returns the 1-based position of the leaf with the given 0-based leaf index.
@@ -57,7 +59,10 @@ impl MmrPosition {
                 "leaf_index must be >= 0, got {leaf_index}"
             )));
         }
-        Ok(2 * leaf_index + 1 - (leaf_index as u64).count_ones() as i64)
+        let pos_u128 = (leaf_index as u128) * 2 + 1 - (leaf_index as u64).count_ones() as u128;
+        i64::try_from(pos_u128).map_err(|_| {
+            MmrError::OutOfRange(format!("leaf_index {leaf_index} overflows i64 position"))
+        })
     }
 
     /// Returns peak positions in left-to-right (descending height) order.
@@ -67,15 +72,15 @@ impl MmrPosition {
             return peaks;
         }
 
-        let mut pos = 0i64;
-        let mut remaining = mmr_size;
-        let mut height = Self::bit_length(remaining + 1) as i32 - 1;
+        let mut pos = 0u64;
+        let mut remaining = mmr_size as u64;
+        let mut height = (bit_length_u64(remaining + 1) as i32 - 1).min(MAX_HEIGHT as i32);
 
         while remaining > 0 && height >= 0 {
-            let peak_size = (1i64 << (height + 1)) - 1;
+            let peak_size = (1u64 << (height as u32 + 1)) - 1;
             if peak_size <= remaining {
                 pos += peak_size;
-                peaks.push(pos);
+                peaks.push(pos as i64);
                 remaining -= peak_size;
             }
             height -= 1;
@@ -86,11 +91,34 @@ impl MmrPosition {
 
     /// Returns `(sibling_pos, is_left_child)`.
     pub fn sibling(position: i64, height: u32) -> Result<(i64, bool)> {
-        let offset = (1i64 << (height + 1)) - 1;
-        if Self::height(position + 1)? > height {
-            Ok((position - offset, false))
+        if position <= 0 {
+            return Err(MmrError::OutOfRange(format!(
+                "position must be > 0, got {position}"
+            )));
+        }
+        if height >= MAX_HEIGHT {
+            return Err(MmrError::OutOfRange(format!(
+                "height {height} overflows sibling offset"
+            )));
+        }
+        let shift = 1i64
+            .checked_shl(height + 1)
+            .ok_or_else(|| MmrError::OutOfRange(format!("height {height} overflows shift")))?;
+        let offset = shift - 1;
+        let next_pos = position
+            .checked_add(1)
+            .ok_or_else(|| MmrError::OutOfRange(format!("position {position} overflows")))?;
+        if Self::height(next_pos)? > height {
+            let sib = position
+                .checked_sub(offset)
+                .filter(|&p| p >= 1)
+                .ok_or_else(|| MmrError::OutOfRange("sibling position underflow".into()))?;
+            Ok((sib, false))
         } else {
-            Ok((position + offset, true))
+            let sib = position
+                .checked_add(offset)
+                .ok_or_else(|| MmrError::OutOfRange("sibling position overflow".into()))?;
+            Ok((sib, true))
         }
     }
 
@@ -98,9 +126,12 @@ impl MmrPosition {
     #[inline]
     pub fn parent(position: i64, height: u32, is_left_child: bool) -> i64 {
         if is_left_child {
-            position + (1i64 << (height + 1))
+            let step = 1i64
+                .checked_shl(height.saturating_add(1))
+                .unwrap_or(i64::MAX);
+            position.saturating_add(step)
         } else {
-            position + 1
+            position.saturating_add(1)
         }
     }
 
@@ -117,7 +148,12 @@ impl MmrPosition {
         let mut leaf_count = 0i64;
         for peak_pos in Self::peaks(mmr_size) {
             let h = Self::height(peak_pos)?;
-            leaf_count += 1i64 << h;
+            let leaves_in_peak = 1i64
+                .checked_shl(h)
+                .ok_or_else(|| MmrError::OutOfRange(format!("peak height {h} overflows")))?;
+            leaf_count = leaf_count
+                .checked_add(leaves_in_peak)
+                .ok_or_else(|| MmrError::OutOfRange("leaf_count overflow".into()))?;
         }
         Ok(leaf_count)
     }
@@ -138,12 +174,12 @@ impl MmrPosition {
             return Ok(0);
         }
 
-        let mut valid_size = 0i64;
-        let mut remaining = mmr_size;
-        let mut height = Self::bit_length(remaining + 1) as i32 - 1;
+        let mut valid_size = 0u64;
+        let mut remaining = mmr_size as u64;
+        let mut height = (bit_length_u64(remaining + 1) as i32 - 1).min(MAX_HEIGHT as i32);
 
         while remaining > 0 && height >= 0 {
-            let peak_size = (1i64 << (height + 1)) - 1;
+            let peak_size = (1u64 << (height as u32 + 1)) - 1;
             if peak_size <= remaining {
                 valid_size += peak_size;
                 remaining -= peak_size;
@@ -151,6 +187,16 @@ impl MmrPosition {
             height -= 1;
         }
 
-        Ok(valid_size)
+        Ok(valid_size as i64)
     }
+}
+
+#[inline]
+fn is_all_ones_u64(n: u64) -> bool {
+    n > 0 && (n.wrapping_add(1) & n) == 0
+}
+
+#[inline]
+fn bit_length_u64(n: u64) -> u32 {
+    if n == 0 { 0 } else { 64 - n.leading_zeros() }
 }

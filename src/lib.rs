@@ -1,8 +1,10 @@
+#[cfg(feature = "async")]
 pub mod async_log;
 pub mod core;
 pub mod error;
 pub mod signing;
 
+#[cfg(feature = "async")]
 pub use async_log::AsyncSecureLog;
 pub use core::frame_format::{
     DefaultFrameFormat, FrameFormat, frame_format_by_id, register_frame_format,
@@ -24,6 +26,9 @@ pub use signing::algorithm::{HashAlgorithm, PqcBackend, SignatureAlgorithm};
 pub use signing::ers::{
     ArchiveTimeStamp, ArchiveTimeStampChain, ErsVerificationDetail, ErsVerifyOptions,
     EvidenceRecord,
+};
+pub use signing::hybrid::{
+    HYBRID_MAGIC, compute_hybrid_preimage, decode_hybrid_signature, encode_hybrid_signature,
 };
 pub use signing::local_signer::{
     LocalSigner, LocalVerifier, SoftwareLocalSigner, SoftwareLocalVerifier,

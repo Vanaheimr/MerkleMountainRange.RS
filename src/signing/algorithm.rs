@@ -20,6 +20,14 @@ pub enum SignatureAlgorithm {
     SlhDsaSha2_192f,
     SlhDsaSha2_256s,
     SlhDsaSha2_256f,
+    HybridEd25519MlDsa44,
+    HybridEcdsaP256MlDsa44,
+    HybridEd25519MlDsa65,
+    HybridEcdsaP384MlDsa65,
+    HybridEd448MlDsa87,
+    HybridEcdsaP521MlDsa87,
+    HybridEd25519SlhDsaSha2_128f,
+    HybridEcdsaP256SlhDsaSha2_128f,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +62,15 @@ pub const OID_SLH_DSA_SHA2_192F: &str = "2.16.840.1.101.3.4.3.23";
 pub const OID_SLH_DSA_SHA2_256S: &str = "2.16.840.1.101.3.4.3.24";
 pub const OID_SLH_DSA_SHA2_256F: &str = "2.16.840.1.101.3.4.3.25";
 
+pub const OID_HYBRID_ED25519_ML_DSA_44: &str = "1.3.6.1.4.1.62850.1.1";
+pub const OID_HYBRID_ECDSA_P256_ML_DSA_44: &str = "1.3.6.1.4.1.62850.1.2";
+pub const OID_HYBRID_ED25519_ML_DSA_65: &str = "1.3.6.1.4.1.62850.1.3";
+pub const OID_HYBRID_ECDSA_P384_ML_DSA_65: &str = "1.3.6.1.4.1.62850.1.4";
+pub const OID_HYBRID_ED448_ML_DSA_87: &str = "1.3.6.1.4.1.62850.1.5";
+pub const OID_HYBRID_ECDSA_P521_ML_DSA_87: &str = "1.3.6.1.4.1.62850.1.6";
+pub const OID_HYBRID_ED25519_SLH_DSA_SHA2_128F: &str = "1.3.6.1.4.1.62850.1.7";
+pub const OID_HYBRID_ECDSA_P256_SLH_DSA_SHA2_128F: &str = "1.3.6.1.4.1.62850.1.8";
+
 pub const OID_SHA256: &str = "2.16.840.1.101.3.4.2.1";
 pub const OID_SHA384: &str = "2.16.840.1.101.3.4.2.2";
 pub const OID_SHA512: &str = "2.16.840.1.101.3.4.2.3";
@@ -78,6 +95,14 @@ impl SignatureAlgorithm {
             Self::SlhDsaSha2_192f => OID_SLH_DSA_SHA2_192F,
             Self::SlhDsaSha2_256s => OID_SLH_DSA_SHA2_256S,
             Self::SlhDsaSha2_256f => OID_SLH_DSA_SHA2_256F,
+            Self::HybridEd25519MlDsa44 => OID_HYBRID_ED25519_ML_DSA_44,
+            Self::HybridEcdsaP256MlDsa44 => OID_HYBRID_ECDSA_P256_ML_DSA_44,
+            Self::HybridEd25519MlDsa65 => OID_HYBRID_ED25519_ML_DSA_65,
+            Self::HybridEcdsaP384MlDsa65 => OID_HYBRID_ECDSA_P384_ML_DSA_65,
+            Self::HybridEd448MlDsa87 => OID_HYBRID_ED448_ML_DSA_87,
+            Self::HybridEcdsaP521MlDsa87 => OID_HYBRID_ECDSA_P521_ML_DSA_87,
+            Self::HybridEd25519SlhDsaSha2_128f => OID_HYBRID_ED25519_SLH_DSA_SHA2_128F,
+            Self::HybridEcdsaP256SlhDsaSha2_128f => OID_HYBRID_ECDSA_P256_SLH_DSA_SHA2_128F,
         }
     }
 
@@ -97,6 +122,14 @@ impl SignatureAlgorithm {
             OID_SLH_DSA_SHA2_192F => Some(Self::SlhDsaSha2_192f),
             OID_SLH_DSA_SHA2_256S => Some(Self::SlhDsaSha2_256s),
             OID_SLH_DSA_SHA2_256F => Some(Self::SlhDsaSha2_256f),
+            OID_HYBRID_ED25519_ML_DSA_44 => Some(Self::HybridEd25519MlDsa44),
+            OID_HYBRID_ECDSA_P256_ML_DSA_44 => Some(Self::HybridEcdsaP256MlDsa44),
+            OID_HYBRID_ED25519_ML_DSA_65 => Some(Self::HybridEd25519MlDsa65),
+            OID_HYBRID_ECDSA_P384_ML_DSA_65 => Some(Self::HybridEcdsaP384MlDsa65),
+            OID_HYBRID_ED448_ML_DSA_87 => Some(Self::HybridEd448MlDsa87),
+            OID_HYBRID_ECDSA_P521_ML_DSA_87 => Some(Self::HybridEcdsaP521MlDsa87),
+            OID_HYBRID_ED25519_SLH_DSA_SHA2_128F => Some(Self::HybridEd25519SlhDsaSha2_128f),
+            OID_HYBRID_ECDSA_P256_SLH_DSA_SHA2_128F => Some(Self::HybridEcdsaP256SlhDsaSha2_128f),
             _ => None,
         }
     }
@@ -117,6 +150,14 @@ impl SignatureAlgorithm {
             Self::SlhDsaSha2_192f => "SlhDsaSha2_192f",
             Self::SlhDsaSha2_256s => "SlhDsaSha2_256s",
             Self::SlhDsaSha2_256f => "SlhDsaSha2_256f",
+            Self::HybridEd25519MlDsa44 => "HybridEd25519MlDsa44",
+            Self::HybridEcdsaP256MlDsa44 => "HybridEcdsaP256MlDsa44",
+            Self::HybridEd25519MlDsa65 => "HybridEd25519MlDsa65",
+            Self::HybridEcdsaP384MlDsa65 => "HybridEcdsaP384MlDsa65",
+            Self::HybridEd448MlDsa87 => "HybridEd448MlDsa87",
+            Self::HybridEcdsaP521MlDsa87 => "HybridEcdsaP521MlDsa87",
+            Self::HybridEd25519SlhDsaSha2_128f => "HybridEd25519SlhDsaSha2_128f",
+            Self::HybridEcdsaP256SlhDsaSha2_128f => "HybridEcdsaP256SlhDsaSha2_128f",
         }
     }
 
@@ -137,6 +178,14 @@ impl SignatureAlgorithm {
             "slh-dsa-sha2-192f" | "sphincs-sha2-192f" => Ok(Self::SlhDsaSha2_192f),
             "slh-dsa-sha2-256s" | "sphincs-sha2-256s" => Ok(Self::SlhDsaSha2_256s),
             "slh-dsa-sha2-256f" | "sphincs-sha2-256f" => Ok(Self::SlhDsaSha2_256f),
+            "hybrid-ed25519-ml-dsa-44" => Ok(Self::HybridEd25519MlDsa44),
+            "hybrid-ecdsa-p256-ml-dsa-44" => Ok(Self::HybridEcdsaP256MlDsa44),
+            "hybrid-ed25519-ml-dsa-65" => Ok(Self::HybridEd25519MlDsa65),
+            "hybrid-ecdsa-p384-ml-dsa-65" => Ok(Self::HybridEcdsaP384MlDsa65),
+            "hybrid-ed448-ml-dsa-87" => Ok(Self::HybridEd448MlDsa87),
+            "hybrid-ecdsa-p521-ml-dsa-87" => Ok(Self::HybridEcdsaP521MlDsa87),
+            "hybrid-ed25519-slh-dsa-sha2-128f" => Ok(Self::HybridEd25519SlhDsaSha2_128f),
+            "hybrid-ecdsa-p256-slh-dsa-sha2-128f" => Ok(Self::HybridEcdsaP256SlhDsaSha2_128f),
             _ => Err(MmrError::InvalidArgument(format!(
                 "Unknown signature algorithm: {name}"
             ))),
@@ -168,6 +217,27 @@ impl SignatureAlgorithm {
 
     pub fn is_pqc(self) -> bool {
         self.is_ml_dsa() || self.is_slh_dsa()
+    }
+
+    pub fn is_hybrid(self) -> bool {
+        self.hybrid_components().is_some()
+    }
+
+    /// Returns `(classical_component, pqc_component)` for hybrid algorithms, or `None` for standalone algorithms.
+    pub fn hybrid_components(self) -> Option<(SignatureAlgorithm, SignatureAlgorithm)> {
+        match self {
+            Self::HybridEd25519MlDsa44 => Some((Self::Ed25519, Self::MlDsa44)),
+            Self::HybridEcdsaP256MlDsa44 => Some((Self::EcdsaP256Sha256, Self::MlDsa44)),
+            Self::HybridEd25519MlDsa65 => Some((Self::Ed25519, Self::MlDsa65)),
+            Self::HybridEcdsaP384MlDsa65 => Some((Self::EcdsaP384Sha384, Self::MlDsa65)),
+            Self::HybridEd448MlDsa87 => Some((Self::Ed448, Self::MlDsa87)),
+            Self::HybridEcdsaP521MlDsa87 => Some((Self::EcdsaP521Sha512, Self::MlDsa87)),
+            Self::HybridEd25519SlhDsaSha2_128f => Some((Self::Ed25519, Self::SlhDsaSha2_128f)),
+            Self::HybridEcdsaP256SlhDsaSha2_128f => {
+                Some((Self::EcdsaP256Sha256, Self::SlhDsaSha2_128f))
+            }
+            _ => None,
+        }
     }
 }
 

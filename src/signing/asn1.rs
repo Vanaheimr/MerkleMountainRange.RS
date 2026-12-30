@@ -3,6 +3,12 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 
 use crate::error::{MmrError, Result};
 
+/// Maximum permitted ASN.1 DER nesting depth.
+pub const MAX_ASN1_DEPTH: usize = 64;
+
+/// Maximum permitted file size for untrusted snapshot/ERS/PEM file reads (64 MiB).
+pub const MAX_UNTRUSTED_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 pub const TAG_BOOLEAN: u8 = 0x01;
 pub const TAG_INTEGER: u8 = 0x02;
 pub const TAG_BIT_STRING: u8 = 0x03;
@@ -23,15 +29,33 @@ pub struct DerNode<'a> {
     pub tag_number: u32,
     pub raw: &'a [u8],
     pub content: &'a [u8],
+    depth: usize,
 }
 
 impl<'a> DerNode<'a> {
     pub fn children(&self) -> Result<Vec<DerNode<'a>>> {
-        parse_der_children(self.content)
+        parse_der_children_depth(self.content, self.depth + 1)
+    }
+
+    pub fn depth(&self) -> usize {
+        self.depth
     }
 }
 
-pub fn parse_der_at(bytes: &[u8], mut offset: usize) -> Result<(DerNode<'_>, usize)> {
+pub fn parse_der_at(bytes: &[u8], offset: usize) -> Result<(DerNode<'_>, usize)> {
+    parse_der_at_depth(bytes, offset, 0)
+}
+
+pub fn parse_der_at_depth(
+    bytes: &[u8],
+    mut offset: usize,
+    depth: usize,
+) -> Result<(DerNode<'_>, usize)> {
+    if depth >= MAX_ASN1_DEPTH {
+        return Err(MmrError::InvalidData(format!(
+            "ASN.1 DER nesting depth exceeds maximum of {MAX_ASN1_DEPTH}."
+        )));
+    }
     if offset >= bytes.len() {
         return Err(MmrError::InvalidData("ASN.1 DER truncated at tag.".into()));
     }
@@ -47,14 +71,23 @@ pub fn parse_der_at(bytes: &[u8], mut offset: usize) -> Result<(DerNode<'_>, usi
         let mut count = 0;
         loop {
             if offset >= bytes.len() {
-                return Err(MmrError::InvalidData("ASN.1 DER truncated in high tag.".into()));
+                return Err(MmrError::InvalidData(
+                    "ASN.1 DER truncated in high tag.".into(),
+                ));
             }
             let b = bytes[offset];
             offset += 1;
+            if count == 0 && b == 0x80 {
+                return Err(MmrError::InvalidData(
+                    "ASN.1 DER non-minimal high tag number.".into(),
+                ));
+            }
             tag_number = (tag_number << 7) | (b & 0x7f) as u32;
             count += 1;
             if count > 4 {
-                return Err(MmrError::InvalidData("ASN.1 DER tag number too large.".into()));
+                return Err(MmrError::InvalidData(
+                    "ASN.1 DER tag number too large.".into(),
+                ));
             }
             if (b & 0x80) == 0 {
                 break;
@@ -63,7 +96,9 @@ pub fn parse_der_at(bytes: &[u8], mut offset: usize) -> Result<(DerNode<'_>, usi
     }
 
     if offset >= bytes.len() {
-        return Err(MmrError::InvalidData("ASN.1 DER truncated at length.".into()));
+        return Err(MmrError::InvalidData(
+            "ASN.1 DER truncated at length.".into(),
+        ));
     }
     let len_byte = bytes[offset];
     offset += 1;
@@ -76,7 +111,11 @@ pub fn parse_der_at(bytes: &[u8], mut offset: usize) -> Result<(DerNode<'_>, usi
                 "ASN.1 indefinite length not allowed in DER.".into(),
             ));
         }
-        if num_octets > 4 || offset + num_octets > bytes.len() {
+        if num_octets > 4
+            || offset
+                .checked_add(num_octets)
+                .is_none_or(|e| e > bytes.len())
+        {
             return Err(MmrError::InvalidData(
                 "ASN.1 DER invalid or truncated length.".into(),
             ));
@@ -89,13 +128,17 @@ pub fn parse_der_at(bytes: &[u8], mut offset: usize) -> Result<(DerNode<'_>, usi
         l
     };
 
-    if offset.checked_add(length).map_or(true, |end| end > bytes.len()) {
+    let Some(end) = offset.checked_add(length) else {
+        return Err(MmrError::InvalidData(
+            "ASN.1 DER content length overflow.".into(),
+        ));
+    };
+    if end > bytes.len() {
         return Err(MmrError::InvalidData(
             "ASN.1 DER content exceeds buffer length.".into(),
         ));
     }
 
-    let end = offset + length;
     Ok((
         DerNode {
             tag: first_tag,
@@ -104,13 +147,18 @@ pub fn parse_der_at(bytes: &[u8], mut offset: usize) -> Result<(DerNode<'_>, usi
             tag_number,
             raw: &bytes[start..end],
             content: &bytes[offset..end],
+            depth,
         },
         end,
     ))
 }
 
 pub fn parse_der(bytes: &[u8]) -> Result<DerNode<'_>> {
-    let (node, next) = parse_der_at(bytes, 0)?;
+    parse_der_with_depth(bytes, 0)
+}
+
+pub fn parse_der_with_depth(bytes: &[u8], depth: usize) -> Result<DerNode<'_>> {
+    let (node, next) = parse_der_at_depth(bytes, 0, depth)?;
     if next != bytes.len() {
         return Err(MmrError::InvalidData(format!(
             "ASN.1 DER unexpected trailing bytes ({} bytes).",
@@ -121,14 +169,37 @@ pub fn parse_der(bytes: &[u8]) -> Result<DerNode<'_>> {
 }
 
 pub fn parse_der_children(bytes: &[u8]) -> Result<Vec<DerNode<'_>>> {
+    parse_der_children_depth(bytes, 0)
+}
+
+pub fn parse_der_children_depth(bytes: &[u8], depth: usize) -> Result<Vec<DerNode<'_>>> {
+    if depth >= MAX_ASN1_DEPTH {
+        return Err(MmrError::InvalidData(format!(
+            "ASN.1 DER nesting depth exceeds maximum of {MAX_ASN1_DEPTH}."
+        )));
+    }
     let mut out = Vec::new();
     let mut offset = 0;
     while offset < bytes.len() {
-        let (node, next) = parse_der_at(bytes, offset)?;
+        let (node, next) = parse_der_at_depth(bytes, offset, depth)?;
         out.push(node);
         offset = next;
     }
     Ok(out)
+}
+
+/// Validates that an untrusted DER tree does not exceed `MAX_ASN1_DEPTH`.
+pub fn validate_der_depth(bytes: &[u8]) -> Result<()> {
+    fn walk(node: &DerNode<'_>) -> Result<()> {
+        if node.constructed {
+            for child in node.children()? {
+                walk(&child)?;
+            }
+        }
+        Ok(())
+    }
+    let root = parse_der(bytes)?;
+    walk(&root)
 }
 
 // ---------------- Encoding ----------------
@@ -237,29 +308,48 @@ pub fn der_integer_unsigned_bytes(bytes: &[u8]) -> Vec<u8> {
     der_wrap(TAG_INTEGER, slice)
 }
 
+fn push_base128(out: &mut Vec<u8>, mut value: u128) {
+    if value == 0 {
+        out.push(0);
+        return;
+    }
+    let mut enc = Vec::new();
+    while value > 0 {
+        enc.push((value & 0x7f) as u8);
+        value >>= 7;
+    }
+    enc.reverse();
+    for &b in &enc[..enc.len() - 1] {
+        out.push(b | 0x80);
+    }
+    if let Some(&last) = enc.last() {
+        out.push(last);
+    }
+}
+
 pub fn der_oid(oid: &str) -> Result<Vec<u8>> {
-    let parts: std::result::Result<Vec<u64>, _> = oid.split('.').map(|s| s.parse::<u64>()).collect();
+    let parts: std::result::Result<Vec<u128>, _> =
+        oid.split('.').map(|s| s.parse::<u128>()).collect();
     let parts = parts.map_err(|_| MmrError::InvalidData(format!("Invalid OID '{oid}'.")))?;
     if parts.len() < 2 {
         return Err(MmrError::InvalidData(format!("OID '{oid}' too short.")));
     }
-    let mut out = vec![(parts[0] * 40 + parts[1]) as u8];
+    let arc0 = parts[0];
+    let arc1 = parts[1];
+    if arc0 > 2 || (arc0 < 2 && arc1 >= 40) {
+        return Err(MmrError::InvalidData(format!(
+            "Invalid leading OID arcs in '{oid}'."
+        )));
+    }
+    let first_subid = arc0
+        .checked_mul(40)
+        .and_then(|v| v.checked_add(arc1))
+        .ok_or_else(|| MmrError::InvalidData(format!("OID '{oid}' arc overflow.")))?;
+
+    let mut out = Vec::new();
+    push_base128(&mut out, first_subid);
     for &arc in &parts[2..] {
-        if arc == 0 {
-            out.push(0);
-            continue;
-        }
-        let mut enc = Vec::new();
-        let mut v = arc;
-        while v > 0 {
-            enc.push((v & 0x7f) as u8);
-            v >>= 7;
-        }
-        enc.reverse();
-        for i in 0..enc.len() - 1 {
-            out.push(enc[i] | 0x80);
-        }
-        out.push(enc[enc.len() - 1]);
+        push_base128(&mut out, arc);
     }
     Ok(der_wrap(TAG_OID, &out))
 }
@@ -268,30 +358,45 @@ pub fn decode_oid(content: &[u8]) -> Result<String> {
     if content.is_empty() {
         return Err(MmrError::InvalidData("Empty OID.".into()));
     }
-    let first = content[0];
-    let arc0 = if first < 40 {
-        0
-    } else if first < 80 {
-        1
-    } else {
-        2
-    };
-    let arc1 = first - arc0 * 40;
-    let mut arcs = vec![arc0.to_string(), arc1.to_string()];
-
+    let mut subids: Vec<u128> = Vec::new();
     let mut v = 0u128;
     let mut in_arc = false;
-    for &b in &content[1..] {
+
+    for &b in content {
+        if !in_arc && b == 0x80 {
+            return Err(MmrError::InvalidData(
+                "Non-minimal OID subidentifier encoding.".into(),
+            ));
+        }
+        if v > (u128::MAX >> 7) {
+            return Err(MmrError::InvalidData("OID subidentifier overflow.".into()));
+        }
         v = (v << 7) | (b & 0x7f) as u128;
         in_arc = true;
         if (b & 0x80) == 0 {
-            arcs.push(v.to_string());
+            subids.push(v);
             v = 0;
             in_arc = false;
         }
     }
-    if in_arc {
+    if in_arc || subids.is_empty() {
         return Err(MmrError::InvalidData("Truncated OID.".into()));
+    }
+
+    let first = subids[0];
+    let (arc0, arc1) = if first < 40 {
+        (0u128, first)
+    } else if first < 80 {
+        (1u128, first - 40)
+    } else {
+        (2u128, first - 80)
+    };
+
+    let mut arcs = Vec::with_capacity(subids.len() + 1);
+    arcs.push(arc0.to_string());
+    arcs.push(arc1.to_string());
+    for &sub in &subids[1..] {
+        arcs.push(sub.to_string());
     }
     Ok(arcs.join("."))
 }
@@ -300,7 +405,11 @@ pub fn decode_integer_i64(content: &[u8]) -> Result<i64> {
     if content.is_empty() || content.len() > 8 {
         return Err(MmrError::InvalidData("Invalid INTEGER length.".into()));
     }
-    let mut v = if (content[0] & 0x80) != 0 { -1i64 } else { 0i64 };
+    let mut v = if (content[0] & 0x80) != 0 {
+        -1i64
+    } else {
+        0i64
+    };
     for &b in content {
         v = (v << 8) | b as i64;
     }
@@ -310,11 +419,18 @@ pub fn decode_integer_i64(content: &[u8]) -> Result<i64> {
 pub fn decode_generalized_time(content: &[u8]) -> Result<DateTime<Utc>> {
     let s = std::str::from_utf8(content)
         .map_err(|_| MmrError::InvalidData("Non-ASCII GeneralizedTime.".into()))?;
-    if !s.ends_with('Z') || s.len() < 15 {
-        return Err(MmrError::InvalidData(format!("Invalid GeneralizedTime '{s}'.")));
+    if !s.is_ascii() || !s.ends_with('Z') || s.len() < 15 {
+        return Err(MmrError::InvalidData(format!(
+            "Invalid GeneralizedTime '{s}'."
+        )));
     }
     let core = &s[..s.len() - 1];
     let (main, frac_ms) = if let Some((m, f)) = core.split_once('.') {
+        if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(MmrError::InvalidData(format!(
+                "Invalid GeneralizedTime '{s}'."
+            )));
+        }
         let mut padded = f.to_string();
         while padded.len() < 3 {
             padded.push('0');
@@ -326,15 +442,29 @@ pub fn decode_generalized_time(content: &[u8]) -> Result<DateTime<Utc>> {
     } else {
         (core, 0)
     };
-    if main.len() != 14 {
-        return Err(MmrError::InvalidData(format!("Invalid GeneralizedTime '{s}'.")));
+    if main.len() != 14 || !main.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(MmrError::InvalidData(format!(
+            "Invalid GeneralizedTime '{s}'."
+        )));
     }
-    let year: i32 = main[0..4].parse().map_err(|_| MmrError::InvalidData(s.into()))?;
-    let month: u32 = main[4..6].parse().map_err(|_| MmrError::InvalidData(s.into()))?;
-    let day: u32 = main[6..8].parse().map_err(|_| MmrError::InvalidData(s.into()))?;
-    let hour: u32 = main[8..10].parse().map_err(|_| MmrError::InvalidData(s.into()))?;
-    let min: u32 = main[10..12].parse().map_err(|_| MmrError::InvalidData(s.into()))?;
-    let sec: u32 = main[12..14].parse().map_err(|_| MmrError::InvalidData(s.into()))?;
+    let year: i32 = main[0..4]
+        .parse()
+        .map_err(|_| MmrError::InvalidData(s.into()))?;
+    let month: u32 = main[4..6]
+        .parse()
+        .map_err(|_| MmrError::InvalidData(s.into()))?;
+    let day: u32 = main[6..8]
+        .parse()
+        .map_err(|_| MmrError::InvalidData(s.into()))?;
+    let hour: u32 = main[8..10]
+        .parse()
+        .map_err(|_| MmrError::InvalidData(s.into()))?;
+    let min: u32 = main[10..12]
+        .parse()
+        .map_err(|_| MmrError::InvalidData(s.into()))?;
+    let sec: u32 = main[12..14]
+        .parse()
+        .map_err(|_| MmrError::InvalidData(s.into()))?;
 
     let date = NaiveDate::from_ymd_opt(year, month, day)
         .ok_or_else(|| MmrError::InvalidData(format!("Invalid date in GeneralizedTime '{s}'.")))?;
@@ -361,24 +491,23 @@ pub fn parse_pem_blocks(pem: &str) -> Result<Vec<(String, Vec<u8>)>> {
 
     for line in pem.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("-----BEGIN ") {
-            if let Some(label) = rest.strip_suffix("-----") {
-                current_type = Some(label.trim().to_string());
-                b64.clear();
-                continue;
-            }
+        if let Some(rest) = trimmed.strip_prefix("-----BEGIN ")
+            && let Some(label) = rest.strip_suffix("-----")
+        {
+            current_type = Some(label.trim().to_string());
+            b64.clear();
+            continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("-----END ") {
-            if let Some(label) = rest.strip_suffix("-----") {
-                if current_type.as_deref() == Some(label.trim()) {
-                    let der = B64
-                        .decode(&b64)
-                        .map_err(|e| MmrError::InvalidData(format!("Bad PEM base64: {e}")))?;
-                    blocks.push((current_type.take().unwrap(), der));
-                    b64.clear();
-                    continue;
-                }
-            }
+        if let Some(rest) = trimmed.strip_prefix("-----END ")
+            && let Some(label) = rest.strip_suffix("-----")
+            && current_type.as_deref() == Some(label.trim())
+        {
+            let der = B64
+                .decode(&b64)
+                .map_err(|e| MmrError::InvalidData(format!("Bad PEM base64: {e}")))?;
+            blocks.push((current_type.take().unwrap(), der));
+            b64.clear();
+            continue;
         }
         if current_type.is_some() {
             b64.push_str(trimmed);
@@ -396,4 +525,19 @@ pub fn encode_pem(label: &str, der: &[u8]) -> String {
     }
     out.push_str(&format!("-----END {label}-----\n"));
     out
+}
+
+/// Reads a file into memory while enforcing a maximum byte cap.
+pub fn read_file_bounded<P: AsRef<std::path::Path>>(path: P, max_bytes: u64) -> Result<Vec<u8>> {
+    let p = path.as_ref();
+    let meta = std::fs::metadata(p)?;
+    if meta.len() > max_bytes {
+        return Err(MmrError::InvalidData(format!(
+            "File '{}' size {} exceeds maximum allowed {} bytes.",
+            p.display(),
+            meta.len(),
+            max_bytes
+        )));
+    }
+    Ok(std::fs::read(p)?)
 }

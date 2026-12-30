@@ -94,7 +94,7 @@ impl AsyncSecureLog {
                 match batch_res {
                     Ok(Ok(results)) => {
                         let seqs: Vec<i64> = batch.iter().map(|p| p.seq).collect();
-                        for (pending, res) in batch.drain(..).zip(results.into_iter()) {
+                        for (pending, res) in batch.drain(..).zip(results) {
                             let _ = pending.tx.send(Ok(res));
                         }
                         mark_batch_completed(&worker_barriers, &seqs);
@@ -161,12 +161,12 @@ impl AsyncSecureLog {
             .is_err()
         {
             mark_batch_completed(&self.barriers, &[seq]);
-            return Err(MmrError::InvalidArgument("AsyncSecureLog worker closed.".into()));
+            return Err(MmrError::InvalidArgument(
+                "AsyncSecureLog worker closed.".into(),
+            ));
         }
 
-        res_rx
-            .await
-            .map_err(|_| MmrError::Cancelled)?
+        res_rx.await.map_err(|_| MmrError::Cancelled)?
     }
 
     /// Forces flushing of all previously enqueued entries via a watermark barrier.

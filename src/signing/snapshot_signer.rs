@@ -12,7 +12,9 @@ use crate::signing::snapshot_record::SnapshotRecord;
 
 pub struct SnapshotSigner<'a> {
     signer: &'a dyn LocalSigner,
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
     tsa: Option<&'a Rfc3161TimestampClient>,
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
     tsa_hash_alg: HashAlgorithm,
 }
 
@@ -29,7 +31,8 @@ impl<'a> SnapshotSigner<'a> {
         }
     }
 
-    pub async fn sign(
+    /// Synchronously signs a snapshot locally (without contacting a remote TSA).
+    pub fn sign_local(
         &self,
         snapshot: &Snapshot,
         signer_id: impl Into<String>,
@@ -53,21 +56,32 @@ impl<'a> SnapshotSigner<'a> {
         let canonical = record.to_canonical_bytes()?;
         let local_sig = self.signer.sign(&canonical)?;
 
-        let tsa_token = match self.tsa {
-            Some(tsa) => Some(
-                tsa.request_token(&canonical, self.tsa_hash_alg, true, None)
-                    .await?,
-            ),
-            None => None,
-        };
-
         Ok(SignedSnapshot {
             record,
-            rfc3161_token: tsa_token,
+            raw_record_bytes: canonical,
+            rfc3161_token: None,
             local_signature_algorithm_oid: self.signer.algorithm_oid().to_string(),
             local_signature: local_sig,
             signer_certificate_der: self.signer.certificate_der().map(|b| b.to_vec()),
         })
+    }
+
+    #[cfg(feature = "http")]
+    pub async fn sign(
+        &self,
+        snapshot: &Snapshot,
+        signer_id: impl Into<String>,
+        attributes: Option<BTreeMap<String, String>>,
+        hash_algorithm_id: i32,
+    ) -> Result<SignedSnapshot> {
+        let mut signed = self.sign_local(snapshot, signer_id, attributes, hash_algorithm_id)?;
+        if let Some(tsa) = self.tsa {
+            signed.rfc3161_token = Some(
+                tsa.request_token(&signed.raw_record_bytes, self.tsa_hash_alg, true, None)
+                    .await?,
+            );
+        }
+        Ok(signed)
     }
 
     pub fn standard_attributes(

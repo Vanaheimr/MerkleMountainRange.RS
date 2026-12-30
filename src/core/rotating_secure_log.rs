@@ -178,7 +178,11 @@ impl RotatingSecureLog {
 
     pub fn current_snapshot(&self) -> Result<Snapshot> {
         let guard = self.active.lock().unwrap();
-        guard.log.as_ref().unwrap().current_snapshot()
+        guard
+            .log
+            .as_ref()
+            .ok_or_else(|| MmrError::InvalidData("No active segment.".into()))?
+            .current_snapshot()
     }
 
     pub fn append(
@@ -187,10 +191,18 @@ impl RotatingSecureLog {
         options: Option<&AppendOptions>,
     ) -> Result<RotatingAppendResult> {
         let mut guard = self.active.lock().unwrap();
-        if self.needs_rotation(guard.log.as_ref().unwrap(), payload.len()) {
+        let active_log = guard
+            .log
+            .as_ref()
+            .ok_or_else(|| MmrError::InvalidData("No active segment.".into()))?;
+        if self.needs_rotation(active_log, payload.len()) {
             self.rotate_locked(&mut guard)?;
         }
-        let entry = guard.log.as_ref().unwrap().append(payload, options)?;
+        let entry = guard
+            .log
+            .as_ref()
+            .ok_or_else(|| MmrError::InvalidData("No active segment.".into()))?
+            .append(payload, options)?;
         Ok(RotatingAppendResult {
             segment_id: guard.id,
             entry,
@@ -230,9 +242,15 @@ impl RotatingSecureLog {
         )
     }
 
+    /// Verifies the full chain of retained segments, enforcing strict contiguity
+    /// (`seg_id == prev_seg_id + 1`) and `VHRSEG01` genesis anchor integrity.
     pub fn verify_chain(&self) -> Result<bool> {
         let guard = self.active.lock().unwrap();
-        guard.log.as_ref().unwrap().flush()?;
+        let active_log = guard
+            .log
+            .as_ref()
+            .ok_or_else(|| MmrError::InvalidData("No active segment.".into()))?;
+        active_log.flush()?;
 
         let seg_ids = discover_segment_ids(&self.root_directory);
         if seg_ids.is_empty() {
@@ -243,11 +261,17 @@ impl RotatingSecureLog {
         let mut prev_snap: Option<Snapshot> = None;
 
         for seg_id in seg_ids {
+            if let Some(p_id) = prev_seg_id
+                && seg_id != p_id + 1
+            {
+                return Ok(false);
+            }
+
             let owned_seg;
             let seg: &SecureLog = if seg_id == guard.id {
-                guard.log.as_ref().unwrap()
+                active_log
             } else {
-                owned_seg = SecureLog::open_with_options(
+                owned_seg = match SecureLog::open_read_only(
                     segment_dir(&self.root_directory, seg_id),
                     SecureLogOptions {
                         hasher: Some(Arc::clone(&self.hasher)),
@@ -255,37 +279,24 @@ impl RotatingSecureLog {
                         frame_format: self.frame_format.clone(),
                         max_replay_entries: self.policy.max_replay_entries_per_segment,
                     },
-                )?;
-                &owned_seg
-            };
-
-            if !seg.verify_internal_consistency()? {
-                return Ok(false);
-            }
-            let count = seg.entry_count();
-            for i in 0..count {
-                if !seg.verify_entry(i)? {
-                    return Ok(false);
-                }
-            }
-
-            if let (Some(p_id), Some(p_snap)) = (prev_seg_id, &prev_snap) {
-                if seg_id == p_id + 1 {
-                    if count == 0 {
-                        return Ok(false);
-                    }
-                    let genesis = seg.read(0)?;
-                    let Some(anchor) = SegmentGenesisAnchor::try_parse(&genesis.payload) else {
-                        return Ok(false);
-                    };
-                    if anchor.previous_segment_id != p_id
-                        || anchor.previous_mmr_size != p_snap.mmr_size
-                        || anchor.previous_leaf_count != p_snap.leaf_count
-                        || !fixed_time_eq(&anchor.previous_root, &p_snap.root)
+                ) {
+                    Ok(s) => s,
+                    Err(MmrError::InvalidData(_)) => return Ok(false),
+                    Err(MmrError::Io(e))
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
+                        ) =>
                     {
                         return Ok(false);
                     }
-                }
+                    Err(e) => return Err(e),
+                };
+                &owned_seg
+            };
+
+            if !verify_segment_and_anchor(seg, seg_id, prev_seg_id, prev_snap.as_ref())? {
+                return Ok(false);
             }
 
             prev_seg_id = Some(seg_id);
@@ -295,8 +306,87 @@ impl RotatingSecureLog {
         Ok(true)
     }
 
+    /// Read-only chain verification of a `RotatingSecureLog` root directory.
+    /// Does not create directories or mutate any files; returns `Err` if `root_directory`
+    /// does not exist.
+    pub fn verify_chain_read_only<P: AsRef<Path>>(root_directory: P) -> Result<bool> {
+        let (verified, _) = Self::verify_chain_read_only_detailed(root_directory)?;
+        Ok(verified)
+    }
+
+    /// Read-only chain verification returning `(verified, segment_count)`.
+    /// Does not create directories or mutate any files; returns `Err` if `root_directory`
+    /// does not exist.
+    pub fn verify_chain_read_only_detailed<P: AsRef<Path>>(
+        root_directory: P,
+    ) -> Result<(bool, usize)> {
+        let root_dir = root_directory.as_ref();
+        if !root_dir.is_dir() {
+            return Err(MmrError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "RotatingSecureLog directory '{}' does not exist.",
+                    root_dir.display()
+                ),
+            )));
+        }
+
+        let seg_ids = discover_segment_ids(root_dir);
+        let segment_count = seg_ids.len();
+        if seg_ids.is_empty() {
+            return Ok((true, 0));
+        }
+
+        let hasher: Arc<dyn MmrHasher> = Arc::new(Sha256MmrHasher);
+        let mut prev_seg_id: Option<i32> = None;
+        let mut prev_snap: Option<Snapshot> = None;
+
+        for seg_id in seg_ids {
+            if let Some(p_id) = prev_seg_id
+                && seg_id != p_id + 1
+            {
+                return Ok((false, segment_count));
+            }
+
+            let seg = match SecureLog::open_read_only(
+                segment_dir(root_dir, seg_id),
+                SecureLogOptions {
+                    hasher: Some(Arc::clone(&hasher)),
+                    ..Default::default()
+                },
+            ) {
+                Ok(s) => s,
+                Err(MmrError::InvalidData(_)) => return Ok((false, segment_count)),
+                Err(MmrError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return Ok((false, segment_count));
+                }
+                Err(e) => return Err(e),
+            };
+
+            if !verify_segment_and_anchor(&seg, seg_id, prev_seg_id, prev_snap.as_ref())? {
+                return Ok((false, segment_count));
+            }
+
+            prev_seg_id = Some(seg_id);
+            prev_snap = Some(seg.current_snapshot()?);
+        }
+
+        Ok((true, segment_count))
+    }
+
     pub fn flush(&self) -> Result<()> {
-        self.active.lock().unwrap().log.as_ref().unwrap().flush()
+        self.active
+            .lock()
+            .unwrap()
+            .log
+            .as_ref()
+            .ok_or_else(|| MmrError::InvalidData("No active segment.".into()))?
+            .flush()
     }
 
     fn needs_rotation(&self, current: &SecureLog, incoming_payload_bytes: usize) -> bool {
@@ -306,27 +396,30 @@ impl RotatingSecureLog {
         if current.entry_count() >= self.policy.max_entries_per_segment {
             return true;
         }
-        let projected = current.log_file_length()
-            + current.frame_format().header_size() as u64
-            + incoming_payload_bytes as u64;
+        let projected = current
+            .log_file_length()
+            .saturating_add(current.frame_format().header_size() as u64)
+            .saturating_add(incoming_payload_bytes as u64);
         projected > self.policy.max_bytes_per_segment
     }
 
     fn rotate_locked(&self, guard: &mut ActiveSegment) -> Result<()> {
         let sealed_id = guard.id;
         let sealed_snap = {
-            let cur = guard.log.as_ref().unwrap();
+            let cur = guard
+                .log
+                .as_ref()
+                .ok_or_else(|| MmrError::InvalidData("No active segment.".into()))?;
             cur.flush()?;
             cur.current_snapshot()?
         };
-        // Drop/close sealed segment before invoking callback / creating next
-        guard.log.take();
 
-        if let Some(ref cb) = self.on_segment_sealed {
-            cb(sealed_id, sealed_snap.clone());
-        }
+        let next_id = sealed_id
+            .checked_add(1)
+            .ok_or_else(|| MmrError::OutOfRange("Segment ID overflow.".into()))?;
 
-        let next_id = sealed_id + 1;
+        // Build the new segment and durably write its genesis anchor BEFORE
+        // swapping out `guard.log`, so on any failure the active segment remains usable.
         let next_log = SecureLog::open_with_options(
             segment_dir(&self.root_directory, next_id),
             SecureLogOptions {
@@ -341,12 +434,17 @@ impl RotatingSecureLog {
             previous_segment_id: sealed_id,
             previous_mmr_size: sealed_snap.mmr_size,
             previous_leaf_count: sealed_snap.leaf_count,
-            previous_root: sealed_snap.root,
+            previous_root: sealed_snap.root.clone(),
         };
         next_log.append(&anchor.to_bytes(), None)?;
 
+        // Atomically swap active segment; the old SecureLog is dropped and closed here.
         guard.id = next_id;
         guard.log = Some(next_log);
+
+        if let Some(ref cb) = self.on_segment_sealed {
+            cb(sealed_id, sealed_snap);
+        }
 
         self.prune_old_segments(next_id);
         Ok(())
@@ -370,6 +468,42 @@ impl RotatingSecureLog {
     }
 }
 
+fn verify_segment_and_anchor(
+    seg: &SecureLog,
+    seg_id: i32,
+    prev_seg_id: Option<i32>,
+    prev_snap: Option<&Snapshot>,
+) -> Result<bool> {
+    if !seg.verify_internal_consistency()? {
+        return Ok(false);
+    }
+    let count = seg.entry_count();
+    for i in 0..count {
+        if !seg.verify_entry(i)? {
+            return Ok(false);
+        }
+    }
+
+    if let (Some(p_id), Some(p_snap)) = (prev_seg_id, prev_snap) {
+        if seg_id != p_id + 1 || count == 0 {
+            return Ok(false);
+        }
+        let genesis = seg.read(0)?;
+        let Some(anchor) = SegmentGenesisAnchor::try_parse(&genesis.payload) else {
+            return Ok(false);
+        };
+        if anchor.previous_segment_id != p_id
+            || anchor.previous_mmr_size != p_snap.mmr_size
+            || anchor.previous_leaf_count != p_snap.leaf_count
+            || !fixed_time_eq(&anchor.previous_root, &p_snap.root)
+        {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
 fn segment_dir(root_dir: &Path, segment_id: i32) -> PathBuf {
     root_dir.join(format!("{SEGMENT_PREFIX}{segment_id:06}"))
 }
@@ -385,12 +519,12 @@ fn discover_segment_ids(root_dir: &Path) -> Vec<i32> {
         }
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
-        if let Some(rest) = s.strip_prefix(SEGMENT_PREFIX) {
-            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-                if let Ok(id) = rest.parse::<i32>() {
-                    ids.push(id);
-                }
-            }
+        if let Some(rest) = s.strip_prefix(SEGMENT_PREFIX)
+            && !rest.is_empty()
+            && rest.chars().all(|c| c.is_ascii_digit())
+            && let Ok(id) = rest.parse::<i32>()
+        {
+            ids.push(id);
         }
     }
     ids.sort_unstable();

@@ -5,43 +5,54 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use serde::Serialize;
+use serde_json::Value;
 
 use vanaheimr_mmr::signing::algorithm::{HashAlgorithm, PqcBackend, SignatureAlgorithm};
+use vanaheimr_mmr::signing::asn1::{MAX_UNTRUSTED_FILE_BYTES, read_file_bounded};
 use vanaheimr_mmr::{
     AppendOptions, ArchiveTimeStamp, ArchiveTimeStampChain, AsyncSecureLog, DefaultFrameFormat,
-    ErsVerifyOptions, EvidenceRecord, FileMmrStore, InMemoryMmrStore, LocalSigner,
-    MerkleMountainRange, MmrError, MmrHasher, MmrPosition, Rfc3161TimestampClient, SecureLog,
-    SecureLogOptions, Sha256MmrHasher, SignedSnapshot, Snapshot, SnapshotRecord, SnapshotSigner,
-    SnapshotVerifier, SoftwareLocalSigner, SoftwareLocalVerifier, VerifyOptions, fixed_time_eq,
+    ErsVerifyOptions, EvidenceRecord, FileMmrStore, InMemoryMmrStore, LocalSigner, LocalVerifier,
+    MerkleMountainRange, MmrError, MmrHasher, MmrPosition, Rfc3161TimestampClient,
+    RotatingSecureLog, SecureLog, SecureLogOptions, SegmentGenesisAnchor, Sha256MmrHasher,
+    SignedSnapshot, Snapshot, SnapshotRecord, SnapshotSigner, SnapshotVerifier,
+    SoftwareLocalSigner, SoftwareLocalVerifier, VerifyOptions, compute_hybrid_preimage,
+    fixed_time_eq,
 };
 
 const USAGE: &str = r#"Vanaheimr.Mmr (Rust) — secure log tool
 
 Global flags (passed anywhere):
-  --json                   structured JSON output on stdout (info/verify commands)
+  --json                   structured JSON output on stdout
   --quiet                  warnings and errors only
   --verbose                debug-level logging
 
 Subcommands:
   selftest                 run all built-in self tests
 
-  info DIR [--json]        print MMR size, leaf count, current root
+  info DIR [--json]        print MMR size, leaf count, current root (read-only)
 
-  verify DIR [--snapshot FILE] [--public-key PEM]
+  append DIR --data UTF8 [--producer ID --seq INT64] [--json]
+                           append an entry to a SecureLog directory
+
+  verify DIR [--recover] [--snapshot FILE] [--public-key PEM]
              [--tsa-trust PEM] [--signer-trust PEM] [--check-revocation]
-             [--pqc-backend auto|native|bouncycastle]
-                           verify entire log; optionally cross-check against
-                           a signed snapshot, with optional TSA/signer trust anchors
+             [--pqc-backend auto|native|bouncycastle] [--json]
+                           verify entire log (read-only by default; --recover runs
+                           3-file crash recovery before verifying)
+
+  verify-chain ROOT_DIR [--json]
+                           read-only RotatingSecureLog chain verification
 
   sign DIR --key PEM [--cert PEM] [--signer-id ID]
            [--algorithm NAME] [--pqc-backend auto|native|bouncycastle]
-           [--tsa URL] [--out FILE]
+           [--tsa URL] [--tsa-hash HASH] [--out FILE]
+           [--operator OP] [--build-hash HASH] [--standard-attrs]
            [--attr KEY=VALUE]*   audit-trail attributes
                            create a signed snapshot of the log root
 
   verify-snapshot FILE --public-key PEM
                   [--tsa-trust PEM] [--signer-trust PEM] [--check-revocation]
-                  [--pqc-backend auto|native|bouncycastle]
+                  [--pqc-backend auto|native|bouncycastle] [--json]
                            verify a signed snapshot in isolation
 
   keygen --algorithm NAME --out PRIV.pem [--pub PUB.pem]
@@ -51,13 +62,20 @@ Subcommands:
                  ml-dsa-44 | ml-dsa-65 | ml-dsa-87 |
                  slh-dsa-sha2-128s | slh-dsa-sha2-128f |
                  slh-dsa-sha2-192s | slh-dsa-sha2-192f |
-                 slh-dsa-sha2-256s | slh-dsa-sha2-256f
+                 slh-dsa-sha2-256s | slh-dsa-sha2-256f |
+                 hybrid-ed25519-ml-dsa-44 | hybrid-ecdsa-p256-ml-dsa-44 |
+                 hybrid-ed25519-ml-dsa-65 | hybrid-ecdsa-p384-ml-dsa-65 |
+                 hybrid-ed448-ml-dsa-87 | hybrid-ecdsa-p521-ml-dsa-87 |
+                 hybrid-ed25519-slh-dsa-sha2-128f | hybrid-ecdsa-p256-slh-dsa-sha2-128f
 
-  ers create   SNAPSHOT --tsa URL --out ER_FILE [--hash sha256]
-  ers renew-ts ER_FILE  --tsa URL --out ER_FILE
-  ers renew-hash ER_FILE --tsa URL --hash sha512 --data SNAPSHOT --out ER_FILE
-  ers verify   ER_FILE  --data SNAPSHOT [--tsa-trust PEM] [--check-revocation]
+  ers create     SNAPSHOT --tsa URL --out ER_FILE [--hash sha256]
+  ers renew-ts   ER_FILE  --tsa URL --out ER_FILE
+  ers renew-hash ER_FILE  --tsa URL --hash sha512 --data SNAPSHOT --out ER_FILE
+  ers verify     ER_FILE  --data SNAPSHOT [--tsa-trust PEM] [--check-revocation] [--json]
                            RFC 4998 Evidence Record long-term validation
+
+  check-vectors VECTORS_JSON [--json]
+                           verify frozen golden conformance test vectors
 "#;
 
 #[derive(Serialize)]
@@ -70,6 +88,36 @@ struct InfoJsonResult {
     leaf_count: i64,
     frame_format: String,
     root: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct AppendJsonResult {
+    command: String,
+    directory: String,
+    leaf_index: i64,
+    leaf_position: i64,
+    mmr_size: i64,
+    leaf_count: i64,
+    root: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct VerifyChainJsonResult {
+    command: String,
+    directory: String,
+    verified: bool,
+    segment_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct CheckVectorsJsonResult {
+    command: String,
+    verified: bool,
+    checks_run: usize,
+    failures: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -174,6 +222,7 @@ fn is_bool_flag(s: &str) -> bool {
             | "--verbose"
             | "--check-revocation"
             | "--standard-attrs"
+            | "--recover"
             | "--help"
             | "-h"
     )
@@ -196,7 +245,7 @@ fn req_opt<'a>(args: &'a [String], name: &str) -> Result<&'a str, MmrError> {
     get_opt(args, name).ok_or_else(|| MmrError::InvalidArgument(format!("Missing required {name}")))
 }
 
-fn positional<'a>(args: &'a [String], index: usize) -> Option<&'a str> {
+fn positional(args: &[String], index: usize) -> Option<&str> {
     let mut seen = 0usize;
     let mut i = 0usize;
     while i < args.len() {
@@ -235,6 +284,15 @@ fn extract_command(args: &[String]) -> (Option<String>, Vec<String>) {
     (Some(cmd), rest)
 }
 
+fn reject_check_revocation(args: &[String]) -> Result<(), MmrError> {
+    if has_flag(args, "--check-revocation") {
+        return Err(MmrError::NotSupported(
+            "Online CRL/OCSP revocation checking (--check-revocation) is not supported.".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     // Use an 8 MiB stack on Windows/POSIX so PQC (ML-DSA/SLH-DSA) and P-521
     // operations never overflow the 1 MiB default Windows main-thread stack in debug builds.
@@ -268,11 +326,14 @@ async fn async_main() -> ExitCode {
     let res = match cmd.as_str() {
         "selftest" => run_selftest().await,
         "info" => run_info(&sub_args),
+        "append" => run_append(&sub_args),
         "verify" => run_verify(&sub_args),
+        "verify-chain" => run_verify_chain(&sub_args),
         "sign" => run_sign(&sub_args).await,
         "verify-snapshot" => run_verify_snapshot(&sub_args),
         "keygen" => run_keygen(&sub_args),
         "ers" => run_ers(&sub_args).await,
+        "check-vectors" => run_check_vectors(&sub_args),
         "help" | "--help" | "-h" => {
             print!("{USAGE}");
             Ok(0)
@@ -303,7 +364,7 @@ fn run_info(args: &[String]) -> Result<u8, MmrError> {
         return Ok(2);
     };
     let json = has_flag(args, "--json");
-    let log = SecureLog::open(dir)?;
+    let log = SecureLog::open_read_only(dir, SecureLogOptions::default())?;
     let snap = log.current_snapshot()?;
     let root_hex = hex::encode_upper(&snap.root);
 
@@ -328,19 +389,120 @@ fn run_info(args: &[String]) -> Result<u8, MmrError> {
     Ok(0)
 }
 
-fn run_verify(args: &[String]) -> Result<u8, MmrError> {
+fn run_append(args: &[String]) -> Result<u8, MmrError> {
     let Some(dir) = positional(args, 0) else {
-        eprintln!("Usage: vmmr verify DIR [--snapshot FILE] [--public-key PEM] [--tsa-trust PEM] [--signer-trust PEM] [--json]");
+        eprintln!("Usage: vmmr append DIR --data UTF8 [--producer ID --seq INT64] [--json]");
         return Ok(2);
     };
+    let data = req_opt(args, "--data")?;
+    let producer = get_opt(args, "--producer");
+    let seq_str = get_opt(args, "--seq");
+    let json = has_flag(args, "--json");
+
+    let append_opts = match (producer, seq_str) {
+        (Some(pid), Some(ss)) => {
+            let seq: i64 = ss
+                .parse()
+                .map_err(|_| MmrError::InvalidArgument(format!("Invalid --seq integer: '{ss}'")))?;
+            Some(AppendOptions::with_producer(pid, seq))
+        }
+        (Some(_), None) => {
+            return Err(MmrError::InvalidArgument(
+                "--producer requires --seq <int64>.".into(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(MmrError::InvalidArgument(
+                "--seq requires --producer <id>.".into(),
+            ));
+        }
+        (None, None) => None,
+    };
+
+    let log = SecureLog::open(dir)?;
+    let res = log.append(data.as_bytes(), append_opts.as_ref())?;
+    let root_hex = hex::encode_upper(&res.root);
+
+    if json {
+        let out = AppendJsonResult {
+            command: "append".into(),
+            directory: dir.into(),
+            leaf_index: res.leaf_index,
+            leaf_position: res.leaf_position,
+            mmr_size: res.new_size,
+            leaf_count: log.entry_count(),
+            root: root_hex,
+        };
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else if !has_flag(args, "--quiet") {
+        println!(
+            "Appended leaf {} (pos {}, size {}, root {})",
+            res.leaf_index, res.leaf_position, res.new_size, root_hex
+        );
+    }
+    Ok(0)
+}
+
+fn run_verify_chain(args: &[String]) -> Result<u8, MmrError> {
+    let Some(dir) = positional(args, 0) else {
+        eprintln!("Usage: vmmr verify-chain ROOT_DIR [--json]");
+        return Ok(2);
+    };
+    let json = has_flag(args, "--json");
+    let (verified, segment_count) = RotatingSecureLog::verify_chain_read_only_detailed(dir)?;
+
+    if json {
+        let out = VerifyChainJsonResult {
+            command: "verify-chain".into(),
+            directory: dir.into(),
+            verified,
+            segment_count,
+        };
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else if !has_flag(args, "--quiet") {
+        eprintln!("Directory     : {dir}");
+        eprintln!("Segment count : {segment_count}");
+        eprintln!(
+            "{}",
+            if verified {
+                "CHAIN VERIFIED OK"
+            } else {
+                "CHAIN VERIFICATION FAILED"
+            }
+        );
+    }
+    Ok(if verified { 0 } else { 1 })
+}
+
+fn run_verify(args: &[String]) -> Result<u8, MmrError> {
+    let Some(dir) = positional(args, 0) else {
+        eprintln!(
+            "Usage: vmmr verify DIR [--recover] [--snapshot FILE] [--public-key PEM] [--tsa-trust PEM] [--signer-trust PEM] [--check-revocation] [--json]"
+        );
+        return Ok(2);
+    };
+    reject_check_revocation(args)?;
+
     let snapshot_path = get_opt(args, "--snapshot");
     let pub_key_path = get_opt(args, "--public-key");
     let tsa_trust_path = get_opt(args, "--tsa-trust");
     let signer_trust_path = get_opt(args, "--signer-trust");
     let _backend = PqcBackend::parse(get_opt(args, "--pqc-backend").unwrap_or("auto"))?;
     let json = has_flag(args, "--json");
+    let recover = has_flag(args, "--recover");
 
-    let log = SecureLog::open(dir)?;
+    let log = if recover {
+        if !Path::new(dir).is_dir() {
+            return Err(MmrError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("SecureLog directory '{dir}' does not exist."),
+            )));
+        }
+        SecureLog::open(dir)?
+    } else {
+        SecureLog::open_read_only(dir, SecureLogOptions::default())?
+    };
+
     let mut warnings = Vec::new();
     let total = log.entry_count();
     let mut bad = 0i64;
@@ -375,7 +537,8 @@ fn run_verify(args: &[String]) -> Result<u8, MmrError> {
             )?;
             let mut opts = VerifyOptions::default();
             if let Some(tp) = tsa_trust_path {
-                opts.tsa_trust_anchors_der = Rfc3161TimestampClient::load_trust_anchors_from_pem(tp)?;
+                opts.tsa_trust_anchors_der =
+                    Rfc3161TimestampClient::load_trust_anchors_from_pem(tp)?;
             }
             if let Some(stp) = signer_trust_path {
                 opts.signer_trust_anchors_der =
@@ -402,8 +565,12 @@ fn run_verify(args: &[String]) -> Result<u8, MmrError> {
             rfc3161_timestamp: v_opt
                 .as_ref()
                 .and_then(|v| v.rfc3161_timestamp.map(|t| t.to_rfc3339())),
-            rfc3161_signer_subject: v_opt.as_ref().and_then(|v| v.rfc3161_signer_subject.clone()),
-            signer_certificate_present: v_opt.as_ref().is_some_and(|v| v.signer_certificate_present),
+            rfc3161_signer_subject: v_opt
+                .as_ref()
+                .and_then(|v| v.rfc3161_signer_subject.clone()),
+            signer_certificate_present: v_opt
+                .as_ref()
+                .is_some_and(|v| v.signer_certificate_present),
             signer_certificate_valid_at_sign_time: v_opt
                 .as_ref()
                 .map(|v| v.signer_certificate_valid_at_sign_time)
@@ -437,19 +604,31 @@ fn run_verify(args: &[String]) -> Result<u8, MmrError> {
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
     } else if !has_flag(args, "--quiet") {
         eprintln!("Per-leaf check: {}/{} ok", total - bad, total);
-        eprintln!("Internal node check: {}", if internal_ok { "ok" } else { "FAIL" });
+        eprintln!(
+            "Internal node check: {}",
+            if internal_ok { "ok" } else { "FAIL" }
+        );
         eprintln!("Recomputed root: {}", hex::encode_upper(&local_root));
         for w in &warnings {
             eprintln!("WARN: {w}");
         }
-        eprintln!("{}", if overall_ok { "VERIFIED OK" } else { "VERIFICATION FAILED" });
+        eprintln!(
+            "{}",
+            if overall_ok {
+                "VERIFIED OK"
+            } else {
+                "VERIFICATION FAILED"
+            }
+        );
     }
     Ok(if overall_ok { 0 } else { 1 })
 }
 
 async fn run_sign(args: &[String]) -> Result<u8, MmrError> {
     let Some(dir) = positional(args, 0) else {
-        eprintln!("Usage: vmmr sign DIR --key PEM [--cert PEM] [--signer-id ID] [--algorithm NAME] [--tsa URL] [--out FILE]");
+        eprintln!(
+            "Usage: vmmr sign DIR --key PEM [--cert PEM] [--signer-id ID] [--algorithm NAME] [--tsa URL] [--tsa-hash HASH] [--out FILE]"
+        );
         return Ok(2);
     };
     let key_path = req_opt(args, "--key")?;
@@ -463,6 +642,7 @@ async fn run_sign(args: &[String]) -> Result<u8, MmrError> {
         });
     let alg_name = get_opt(args, "--algorithm");
     let tsa_url = get_opt(args, "--tsa");
+    let tsa_hash = HashAlgorithm::parse_name(get_opt(args, "--tsa-hash").unwrap_or("sha256"))?;
     let default_out = Path::new(dir).join("snapshot.bin");
     let out_path = get_opt(args, "--out")
         .map(|s| s.to_string())
@@ -474,25 +654,22 @@ async fn run_sign(args: &[String]) -> Result<u8, MmrError> {
     let bh = get_opt(args, "--build-hash");
     let attrs = build_attributes(args, std_attrs, op_id, bh)?;
 
-    let log = SecureLog::open(dir)?;
+    let log = SecureLog::open_read_only(dir, SecureLogOptions::default())?;
     let snap = log.current_snapshot()?;
 
     let parsed_alg = match alg_name {
         Some(n) => Some(SignatureAlgorithm::parse_name(n)?),
         None => None,
     };
-    let signer = SoftwareLocalSigner::load_from_pem_file(
-        key_path,
-        cert_path.map(Path::new),
-        parsed_alg,
-    )?;
+    let signer =
+        SoftwareLocalSigner::load_from_pem_file(key_path, cert_path.map(Path::new), parsed_alg)?;
 
     let tsa = match tsa_url {
         Some(u) => Some(Rfc3161TimestampClient::new(u)?),
         None => None,
     };
 
-    let ss = SnapshotSigner::new(&signer, tsa.as_ref(), HashAlgorithm::Sha256);
+    let ss = SnapshotSigner::new(&signer, tsa.as_ref(), tsa_hash);
     let signed = ss
         .sign(&snap, signer_id, attrs, SnapshotRecord::HASH_ALG_SHA256)
         .await?;
@@ -546,9 +723,13 @@ fn build_attributes(
 
 fn run_verify_snapshot(args: &[String]) -> Result<u8, MmrError> {
     let Some(path) = positional(args, 0) else {
-        eprintln!("Usage: vmmr verify-snapshot FILE --public-key PEM [--tsa-trust PEM] [--signer-trust PEM] [--json]");
+        eprintln!(
+            "Usage: vmmr verify-snapshot FILE --public-key PEM [--tsa-trust PEM] [--signer-trust PEM] [--check-revocation] [--json]"
+        );
         return Ok(2);
     };
+    reject_check_revocation(args)?;
+
     let pub_key_path = req_opt(args, "--public-key")?;
     let tsa_trust_path = get_opt(args, "--tsa-trust");
     let signer_trust_path = get_opt(args, "--signer-trust");
@@ -601,22 +782,60 @@ fn run_verify_snapshot(args: &[String]) -> Result<u8, MmrError> {
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
     } else if !has_flag(args, "--quiet") {
         eprintln!("Snapshot signer  : {}", signed.record.signer_id);
-        eprintln!("Created at       : {}", signed.record.created_at.to_rfc3339());
+        eprintln!(
+            "Created at       : {}",
+            signed.record.created_at.to_rfc3339()
+        );
         eprintln!(
             "MMR size / leaves: {} / {}",
             signed.record.mmr_size, signed.record.leaf_count
         );
-        eprintln!("Root             : {}", hex::encode_upper(&signed.record.root));
+        eprintln!(
+            "Root             : {}",
+            hex::encode_upper(&signed.record.root)
+        );
         eprintln!(
             "Local signature  : {}",
-            if v.local_signature_valid { "OK" } else { "FAIL" }
+            if v.local_signature_valid {
+                "OK"
+            } else {
+                "FAIL"
+            }
         );
         for w in &v.warnings {
             eprintln!("WARN: {w}");
         }
-        eprintln!("{}", if overall { "VERIFIED OK" } else { "VERIFICATION FAILED" });
+        eprintln!(
+            "{}",
+            if overall {
+                "VERIFIED OK"
+            } else {
+                "VERIFICATION FAILED"
+            }
+        );
     }
     Ok(if overall { 0 } else { 1 })
+}
+
+fn write_private_key_file(path: &str, pem: &str) -> Result<(), MmrError> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(pem.as_bytes())?;
+        file.sync_data()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, pem)?;
+    }
+    Ok(())
 }
 
 fn run_keygen(args: &[String]) -> Result<u8, MmrError> {
@@ -627,31 +846,36 @@ fn run_keygen(args: &[String]) -> Result<u8, MmrError> {
 
     let alg = SignatureAlgorithm::parse_name(alg_name)?;
     let signer = SoftwareLocalSigner::generate(alg)?;
-    println!("Generating {alg:?} keypair (SoftwareLocalSigner) ...");
-    fs::write(priv_path, signer.export_private_key_pem()?)?;
-    println!("Wrote private key to {priv_path}");
+    let quiet = has_flag(args, "--quiet");
+    if !quiet {
+        println!("Generating {alg:?} keypair (SoftwareLocalSigner) ...");
+    }
+    write_private_key_file(priv_path, &signer.export_private_key_pem()?)?;
+    if !quiet {
+        println!("Wrote private key to {priv_path}");
+    }
     if let Some(pp) = pub_path {
         fs::write(pp, signer.export_public_key_pem()?)?;
-        println!("Wrote public  key to {pp}");
+        if !quiet {
+            println!("Wrote public  key to {pp}");
+        }
     }
     Ok(0)
 }
 
 async fn run_ers(args: &[String]) -> Result<u8, MmrError> {
-    if args.is_empty() {
+    let (Some(sub), rest) = extract_command(args) else {
         eprintln!("Usage: vmmr ers <create|renew-ts|renew-hash|verify> ...");
         return Ok(2);
-    }
-    let sub = &args[0];
-    let rest = &args[1..];
+    };
     match sub.as_str() {
         "create" => {
-            let Some(snap_path) = positional(rest, 0) else {
+            let Some(snap_path) = positional(&rest, 0) else {
                 return Ok(2);
             };
-            let out_path = req_opt(rest, "--out")?;
-            let tsa_url = get_opt(rest, "--tsa");
-            let hash_alg = HashAlgorithm::parse_name(get_opt(rest, "--hash").unwrap_or("sha256"))?;
+            let out_path = req_opt(&rest, "--out")?;
+            let tsa_url = get_opt(&rest, "--tsa");
+            let hash_alg = HashAlgorithm::parse_name(get_opt(&rest, "--hash").unwrap_or("sha256"))?;
             let signed = SignedSnapshot::read_from_file(snap_path)?;
             let er = if signed.rfc3161_token.is_some() && tsa_url.is_none() {
                 EvidenceRecord::from_signed_snapshot(&signed, hash_alg)?
@@ -661,17 +885,17 @@ async fn run_ers(args: &[String]) -> Result<u8, MmrError> {
                     return Ok(2);
                 };
                 let tsa = Rfc3161TimestampClient::new(url)?;
-                EvidenceRecord::create(&signed.record.to_canonical_bytes()?, &tsa, hash_alg).await?
+                EvidenceRecord::create(&signed.record_bytes()?, &tsa, hash_alg).await?
             };
             er.write_to_file(out_path)?;
             Ok(0)
         }
         "renew-ts" => {
-            let Some(er_path) = positional(rest, 0) else {
+            let Some(er_path) = positional(&rest, 0) else {
                 return Ok(2);
             };
-            let tsa_url = req_opt(rest, "--tsa")?;
-            let out_path = req_opt(rest, "--out")?;
+            let tsa_url = req_opt(&rest, "--tsa")?;
+            let out_path = req_opt(&rest, "--out")?;
             let er = EvidenceRecord::read_from_file(er_path)?;
             let tsa = Rfc3161TimestampClient::new(tsa_url)?;
             let renewed = er.renew_timestamp(&tsa).await?;
@@ -679,29 +903,30 @@ async fn run_ers(args: &[String]) -> Result<u8, MmrError> {
             Ok(0)
         }
         "renew-hash" => {
-            let Some(er_path) = positional(rest, 0) else {
+            let Some(er_path) = positional(&rest, 0) else {
                 return Ok(2);
             };
-            let tsa_url = req_opt(rest, "--tsa")?;
-            let hash_alg = HashAlgorithm::parse_name(req_opt(rest, "--hash")?)?;
-            let data_path = req_opt(rest, "--data")?;
-            let out_path = req_opt(rest, "--out")?;
+            let tsa_url = req_opt(&rest, "--tsa")?;
+            let hash_alg = HashAlgorithm::parse_name(req_opt(&rest, "--hash")?)?;
+            let data_path = req_opt(&rest, "--data")?;
+            let out_path = req_opt(&rest, "--out")?;
             let er = EvidenceRecord::read_from_file(er_path)?;
             let signed = SignedSnapshot::read_from_file(data_path)?;
             let tsa = Rfc3161TimestampClient::new(tsa_url)?;
             let renewed = er
-                .renew_hash_algorithm(&signed.record.to_canonical_bytes()?, hash_alg, &tsa)
+                .renew_hash_algorithm(&signed.record_bytes()?, hash_alg, &tsa)
                 .await?;
             renewed.write_to_file(out_path)?;
             Ok(0)
         }
         "verify" => {
-            let Some(er_path) = positional(rest, 0) else {
+            let Some(er_path) = positional(&rest, 0) else {
                 return Ok(2);
             };
-            let data_path = req_opt(rest, "--data")?;
-            let tsa_trust_path = get_opt(rest, "--tsa-trust");
-            let json = has_flag(rest, "--json");
+            reject_check_revocation(&rest)?;
+            let data_path = req_opt(&rest, "--data")?;
+            let tsa_trust_path = get_opt(&rest, "--tsa-trust");
+            let json = has_flag(&rest, "--json");
 
             let er = EvidenceRecord::read_from_file(er_path)?;
             let signed = SignedSnapshot::read_from_file(data_path)?;
@@ -709,7 +934,7 @@ async fn run_ers(args: &[String]) -> Result<u8, MmrError> {
             if let Some(tp) = tsa_trust_path {
                 opts.trust_anchors_der = Rfc3161TimestampClient::load_trust_anchors_from_pem(tp)?;
             }
-            let (valid, details) = er.verify(&signed.record.to_canonical_bytes()?, &opts);
+            let (valid, details) = er.verify(&signed.record_bytes()?, &opts);
             if json {
                 let out = ErsVerifyJsonResult {
                     command: "ers verify".into(),
@@ -731,7 +956,14 @@ async fn run_ers(args: &[String]) -> Result<u8, MmrError> {
                 };
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {
-                eprintln!("{}", if valid { "VERIFIED OK" } else { "VERIFICATION FAILED" });
+                eprintln!(
+                    "{}",
+                    if valid {
+                        "VERIFIED OK"
+                    } else {
+                        "VERIFICATION FAILED"
+                    }
+                );
             }
             Ok(if valid { 0 } else { 1 })
         }
@@ -740,6 +972,373 @@ async fn run_ers(args: &[String]) -> Result<u8, MmrError> {
             Ok(2)
         }
     }
+}
+
+fn run_check_vectors(args: &[String]) -> Result<u8, MmrError> {
+    let Some(path) = positional(args, 0) else {
+        eprintln!("Usage: vmmr check-vectors GOLDEN_VECTORS_JSON [--json]");
+        return Ok(2);
+    };
+    let json = has_flag(args, "--json");
+
+    let raw = read_file_bounded(path, MAX_UNTRUSTED_FILE_BYTES)?;
+    let root: Value = serde_json::from_slice(&raw)
+        .map_err(|e| MmrError::InvalidData(format!("Invalid golden-vectors JSON: {e}")))?;
+
+    let mut checks_run = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+
+    // 1. positionMath
+    if let Some(pm) = root.get("positionMath") {
+        if let Some(heights) = pm.get("heights").and_then(Value::as_array) {
+            for item in heights {
+                checks_run += 1;
+                let pos = item["position"].as_i64().unwrap_or(-1);
+                let exp = item["height"].as_u64().unwrap_or(u64::MAX) as u32;
+                match MmrPosition::height(pos) {
+                    Ok(got) if got == exp => {}
+                    Ok(got) => {
+                        failures.push(format!("positionMath.height({pos}): got {got}, exp {exp}"))
+                    }
+                    Err(e) => failures.push(format!("positionMath.height({pos}): error {e}")),
+                }
+            }
+        }
+        if let Some(lcts) = pm.get("leafCountToSize").and_then(Value::as_array) {
+            for item in lcts {
+                checks_run += 1;
+                let lc = item["leafCount"].as_i64().unwrap_or(-1);
+                let exp_sz = item["mmrSize"].as_i64().unwrap_or(-1);
+                let exp_peaks: Vec<i64> = item["peaks"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+                    .unwrap_or_default();
+                match MmrPosition::leaf_count_to_size(lc) {
+                    Ok(got) if got == exp_sz => {}
+                    Ok(got) => failures.push(format!(
+                        "positionMath.leafCountToSize({lc}): got {got}, exp {exp_sz}"
+                    )),
+                    Err(e) => {
+                        failures.push(format!("positionMath.leafCountToSize({lc}): error {e}"))
+                    }
+                }
+                checks_run += 1;
+                let got_peaks = MmrPosition::peaks(exp_sz);
+                if got_peaks != exp_peaks {
+                    failures.push(format!(
+                        "positionMath.peaks({exp_sz}): got {got_peaks:?}, exp {exp_peaks:?}"
+                    ));
+                }
+            }
+        }
+        if let Some(vs) = pm.get("validSizes").and_then(Value::as_array) {
+            for item in vs {
+                checks_run += 1;
+                let sz = item["size"].as_i64().unwrap_or(-1);
+                let exp_valid = item["isValid"].as_bool().unwrap_or(false);
+                let exp_largest = item["largestValidAtOrBelow"].as_i64().unwrap_or(-1);
+                if MmrPosition::is_valid_size(sz) != exp_valid {
+                    failures.push(format!(
+                        "positionMath.isValidSize({sz}): got {}, exp {exp_valid}",
+                        !exp_valid
+                    ));
+                }
+                checks_run += 1;
+                match MmrPosition::largest_valid_size_at_or_below(sz) {
+                    Ok(got) if got == exp_largest => {}
+                    Ok(got) => failures.push(format!(
+                        "positionMath.largestValidAtOrBelow({sz}): got {got}, exp {exp_largest}"
+                    )),
+                    Err(e) => failures.push(format!(
+                        "positionMath.largestValidAtOrBelow({sz}): error {e}"
+                    )),
+                }
+            }
+        }
+    } else {
+        failures.push("Missing positionMath section".into());
+    }
+
+    // 2. hashVectors
+    let hasher = Sha256MmrHasher;
+    if let Some(hv) = root.get("hashVectors") {
+        let left32 = [0x11u8; 32];
+        let right32 = [0x22u8; 32];
+        let pairs: [(&str, Vec<u8>); 5] = [
+            ("leafPos1Hello", hasher.hash_leaf(1, b"hello")),
+            ("internalPos3", hasher.hash_internal(3, &left32, &right32)),
+            ("bagSize11", hasher.hash_bag(11, &left32, &right32)),
+            ("rootEmpty", hasher.hash_root(0, &[])),
+            ("rootSize11", hasher.hash_root(11, &left32)),
+        ];
+        for (name, got_bytes) in pairs {
+            checks_run += 1;
+            let got = hex::encode_upper(&got_bytes);
+            let exp = hv
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if got != exp {
+                failures.push(format!("hashVectors.{name}: got {got}, exp {exp}"));
+            }
+        }
+    } else {
+        failures.push("Missing hashVectors section".into());
+    }
+
+    // 3. mmrRoots
+    if let Some(roots) = root.get("mmrRoots").and_then(Value::as_array) {
+        let store = Box::new(InMemoryMmrStore::new(hasher.hash_size())?);
+        let mmr = MerkleMountainRange::new(store, Arc::new(Sha256MmrHasher))?;
+        for item in roots {
+            let lc = item["leafCount"].as_i64().unwrap_or(-1);
+            let exp_sz = item["mmrSize"].as_i64().unwrap_or(-1);
+            let exp_root = item["root"].as_str().unwrap_or("").to_ascii_uppercase();
+            if lc == 0 {
+                checks_run += 1;
+                let got_root = hex::encode_upper(mmr.compute_root()?);
+                if mmr.size() != exp_sz || got_root != exp_root {
+                    failures.push(format!(
+                        "mmrRoots[0]: got size={} root={got_root}, exp size={exp_sz} root={exp_root}",
+                        mmr.size()
+                    ));
+                }
+            } else {
+                checks_run += 1;
+                let r = mmr.append(format!("event-{}", lc - 1).as_bytes())?;
+                let got_root = hex::encode_upper(&r.root);
+                let got_lh = hex::encode_upper(&r.leaf_hash);
+                let exp_pos = item["leafPosition"].as_i64().unwrap_or(-1);
+                let exp_lh = item["leafHash"].as_str().unwrap_or("").to_ascii_uppercase();
+                if r.new_size != exp_sz
+                    || r.leaf_position != exp_pos
+                    || got_lh != exp_lh
+                    || got_root != exp_root
+                {
+                    failures.push(format!(
+                        "mmrRoots[{lc}]: mismatch (size={}, pos={}, root={got_root})",
+                        r.new_size, r.leaf_position
+                    ));
+                }
+            }
+        }
+    } else {
+        failures.push("Missing mmrRoots section".into());
+    }
+
+    // 4. secureLogVector (optional, verified read-only in temp dir)
+    if let Some(slv) = root.get("secureLogVector") {
+        checks_run += 1;
+        let tmp = std::env::temp_dir().join(format!(
+            "vmmr-check-vectors-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp)?;
+        let res = (|| -> Result<(), MmrError> {
+            let mmr_dat = decode_hex_field(slv, "mmrDatHex")?;
+            let log_dat = decode_hex_field(slv, "logDatHex")?;
+            let log_idx = decode_hex_field(slv, "logIdxHex")?;
+            let prod_idx = decode_hex_field(slv, "producersIdxHex")?;
+            fs::write(tmp.join("mmr.dat"), mmr_dat)?;
+            fs::write(tmp.join("log.dat"), log_dat)?;
+            fs::write(tmp.join("log.idx"), log_idx)?;
+            fs::write(tmp.join("producers.idx"), prod_idx)?;
+
+            let log = SecureLog::open_read_only(&tmp, SecureLogOptions::default())?;
+            let exp_entries = slv["entryCount"].as_i64().unwrap_or(-1);
+            let exp_size = slv["mmrSize"].as_i64().unwrap_or(-1);
+            let exp_root = slv["root"].as_str().unwrap_or("").to_ascii_uppercase();
+            let got_root = hex::encode_upper(log.compute_root()?);
+            if log.entry_count() != exp_entries
+                || log.mmr_size() != exp_size
+                || got_root != exp_root
+                || !log.verify_internal_consistency()?
+            {
+                return Err(MmrError::InvalidData(format!(
+                    "secureLogVector root/count mismatch (got entries={}, size={}, root={got_root})",
+                    log.entry_count(),
+                    log.mmr_size()
+                )));
+            }
+            for i in 0..log.entry_count() {
+                if !log.verify_entry(i)? {
+                    return Err(MmrError::InvalidData(format!(
+                        "secureLogVector entry {i} failed verify_entry"
+                    )));
+                }
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&tmp);
+        if let Err(e) = res {
+            failures.push(format!("secureLogVector: {e}"));
+        }
+    }
+
+    // 5. wireFormats
+    if let Some(wf) = root.get("wireFormats") {
+        if let Some(hex_str) = wf.get("segmentGenesisAnchorHex").and_then(Value::as_str) {
+            checks_run += 1;
+            match hex::decode(hex_str) {
+                Ok(raw_bytes) => match SegmentGenesisAnchor::try_parse(&raw_bytes) {
+                    Some(anchor) => {
+                        if anchor.to_bytes() != raw_bytes {
+                            failures.push(
+                                "wireFormats.segmentGenesisAnchorHex: round-trip mismatch".into(),
+                            );
+                        }
+                    }
+                    None => {
+                        failures.push("wireFormats.segmentGenesisAnchorHex: parse failed".into())
+                    }
+                },
+                Err(e) => {
+                    failures.push(format!("wireFormats.segmentGenesisAnchorHex: bad hex: {e}"))
+                }
+            }
+        }
+        if let Some(hex_str) = wf.get("snapshotRecordV2Hex").and_then(Value::as_str) {
+            checks_run += 1;
+            match hex::decode(hex_str) {
+                Ok(raw_bytes) => match SnapshotRecord::parse_canonical(&raw_bytes)
+                    .and_then(|r| r.to_canonical_bytes())
+                {
+                    Ok(rt) if rt == raw_bytes => {}
+                    Ok(_) => {
+                        failures.push("wireFormats.snapshotRecordV2Hex: round-trip mismatch".into())
+                    }
+                    Err(e) => failures.push(format!("wireFormats.snapshotRecordV2Hex: {e}")),
+                },
+                Err(e) => failures.push(format!("wireFormats.snapshotRecordV2Hex: bad hex: {e}")),
+            }
+        }
+        if let Some(hex_str) = wf.get("signedSnapshotHex").and_then(Value::as_str) {
+            checks_run += 1;
+            match hex::decode(hex_str) {
+                Ok(raw_bytes) => {
+                    match SignedSnapshot::parse(&raw_bytes).and_then(|s| s.serialize()) {
+                        Ok(rt) if rt == raw_bytes => {}
+                        Ok(_) => failures
+                            .push("wireFormats.signedSnapshotHex: round-trip mismatch".into()),
+                        Err(e) => failures.push(format!("wireFormats.signedSnapshotHex: {e}")),
+                    }
+                }
+                Err(e) => failures.push(format!("wireFormats.signedSnapshotHex: bad hex: {e}")),
+            }
+        }
+        if let Some(hex_str) = wf.get("evidenceRecordDerHex").and_then(Value::as_str) {
+            checks_run += 1;
+            match hex::decode(hex_str) {
+                Ok(raw_bytes) => {
+                    match EvidenceRecord::decode(&raw_bytes).and_then(|e| e.encode()) {
+                        Ok(rt) if rt == raw_bytes => {}
+                        Ok(_) => failures
+                            .push("wireFormats.evidenceRecordDerHex: round-trip mismatch".into()),
+                        Err(e) => failures.push(format!("wireFormats.evidenceRecordDerHex: {e}")),
+                    }
+                }
+                Err(e) => failures.push(format!("wireFormats.evidenceRecordDerHex: bad hex: {e}")),
+            }
+        }
+    } else {
+        failures.push("Missing wireFormats section".into());
+    }
+
+    // 6. Optional hybridVector
+    if let Some(hv) = root.get("hybridVector") {
+        let oid = hv
+            .get("algorithmOid")
+            .or_else(|| hv.get("oid"))
+            .and_then(Value::as_str)
+            .map(|s| s.to_string())
+            .or_else(|| {
+                hv.get("algorithm")
+                    .and_then(Value::as_str)
+                    .and_then(|name| SignatureAlgorithm::parse_name(name).ok())
+                    .map(|a| a.oid().to_string())
+            });
+        let msg = if let Some(h) = hv.get("messageHex").and_then(Value::as_str) {
+            hex::decode(h).ok()
+        } else {
+            hv.get("message")
+                .and_then(Value::as_str)
+                .map(|s| s.as_bytes().to_vec())
+        };
+
+        if let (Some(oid_s), Some(msg_bytes)) = (&oid, &msg) {
+            if let Some(exp_pre_hex) = hv
+                .get("preImageHex")
+                .or_else(|| hv.get("preimageHex"))
+                .and_then(Value::as_str)
+            {
+                checks_run += 1;
+                match compute_hybrid_preimage(oid_s, msg_bytes) {
+                    Ok(got) => {
+                        if hex::encode_upper(&got) != exp_pre_hex.to_ascii_uppercase() {
+                            failures.push("hybridVector.preImageHex mismatch".into());
+                        }
+                    }
+                    Err(e) => failures.push(format!("hybridVector.preImageHex: {e}")),
+                }
+            }
+            if let (Some(pub_pem), Some(sig_hex)) = (
+                hv.get("publicKeyPem").and_then(Value::as_str),
+                hv.get("signatureHex").and_then(Value::as_str),
+            ) {
+                checks_run += 1;
+                match (
+                    SoftwareLocalVerifier::from_spki_pem(pub_pem, Some(oid_s)),
+                    hex::decode(sig_hex),
+                ) {
+                    (Ok(verifier), Ok(sig_bytes)) => {
+                        if !verifier.verify(msg_bytes, &sig_bytes) {
+                            failures.push("hybridVector signature verification failed".into());
+                        }
+                    }
+                    (Err(e), _) => failures.push(format!("hybridVector publicKeyPem error: {e}")),
+                    (_, Err(e)) => failures.push(format!("hybridVector signatureHex error: {e}")),
+                }
+            }
+        }
+    }
+
+    let verified = failures.is_empty();
+    if json {
+        let out = CheckVectorsJsonResult {
+            command: "check-vectors".into(),
+            verified,
+            checks_run,
+            failures,
+        };
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else if !has_flag(args, "--quiet") {
+        eprintln!("Checks run: {checks_run}");
+        for f in &failures {
+            eprintln!("FAIL: {f}");
+        }
+        eprintln!(
+            "{}",
+            if verified {
+                "VECTORS VERIFIED OK"
+            } else {
+                "VECTOR CHECK FAILED"
+            }
+        );
+    }
+    Ok(if verified { 0 } else { 1 })
+}
+
+fn decode_hex_field(obj: &Value, key: &str) -> Result<Vec<u8>, MmrError> {
+    let s = obj
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| MmrError::InvalidData(format!("Missing hex field '{key}'")))?;
+    hex::decode(s).map_err(|e| MmrError::InvalidData(format!("Invalid hex in '{key}': {e}")))
 }
 
 async fn run_selftest() -> Result<u8, MmrError> {
@@ -812,7 +1411,9 @@ async fn run_selftest() -> Result<u8, MmrError> {
         let alog = AsyncSecureLog::open(&slog_dir, SecureLogOptions::default(), 256, 64)?;
         let mut last_root = Vec::new();
         for i in 0..200 {
-            let r = alog.enqueue(format!("async-{i}").into_bytes(), None).await?;
+            let r = alog
+                .enqueue(format!("async-{i}").into_bytes(), None)
+                .await?;
             last_root = r.root;
         }
         alog.flush().await?;
@@ -831,7 +1432,9 @@ async fn run_selftest() -> Result<u8, MmrError> {
     }
     let _ = fs::remove_dir_all(&tmp);
 
-    println!("[5] Snapshot signing (ECDSA, Ed25519, Ed448, ML-DSA-65, SLH-DSA-SHA2-128f)");
+    println!(
+        "[5] Snapshot signing (ECDSA, Ed25519, Ed448, ML-DSA-65, SLH-DSA-SHA2-128f, Hybrid Ed25519+ML-DSA-65)"
+    );
     let snap = Snapshot {
         mmr_size: 7,
         leaf_count: 4,
@@ -843,13 +1446,19 @@ async fn run_selftest() -> Result<u8, MmrError> {
         SignatureAlgorithm::Ed448,
         SignatureAlgorithm::MlDsa65,
         SignatureAlgorithm::SlhDsaSha2_128f,
+        SignatureAlgorithm::HybridEd25519MlDsa65,
     ] {
         let signer = SoftwareLocalSigner::generate(alg)?;
         let ss = SnapshotSigner::new(&signer, None, HashAlgorithm::Sha256);
         let mut attrs = BTreeMap::new();
         attrs.insert("operator".into(), "alice".into());
         let signed = ss
-            .sign(&snap, "selftest@vanaheimr", Some(attrs), SnapshotRecord::HASH_ALG_SHA256)
+            .sign(
+                &snap,
+                "selftest@vanaheimr",
+                Some(attrs),
+                SnapshotRecord::HASH_ALG_SHA256,
+            )
             .await?;
         let parsed = SignedSnapshot::parse(&signed.serialize()?)?;
         let verifier = signer.to_verifier();
@@ -871,7 +1480,10 @@ async fn run_selftest() -> Result<u8, MmrError> {
     )?;
     let rt = EvidenceRecord::decode(&er.encode()?)?;
     assert_eq!(rt.chains().len(), 1);
-    assert_eq!(rt.chains()[0].archive_time_stamps[0].time_stamp_token, fake_token);
+    assert_eq!(
+        rt.chains()[0].archive_time_stamps[0].time_stamp_token,
+        fake_token
+    );
 
     println!("\nAll tests passed.");
     Ok(0)

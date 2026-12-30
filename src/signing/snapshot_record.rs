@@ -126,7 +126,7 @@ fn parse_common_prefix(s: &[u8]) -> Result<(SnapshotRecord, &[u8])> {
     let root_len = i32::from_be_bytes(s[20..24].try_into().unwrap());
     let mut s = &s[24..];
 
-    if root_len < 0 || root_len > 256 || root_len as usize > s.len() {
+    if !(0..=256).contains(&root_len) || root_len as usize > s.len() {
         return Err(MmrError::InvalidData("Bad root length.".into()));
     }
     let root = s[..root_len as usize].to_vec();
@@ -141,7 +141,7 @@ fn parse_common_prefix(s: &[u8]) -> Result<(SnapshotRecord, &[u8])> {
     let nonce_len = i32::from_be_bytes(s[8..12].try_into().unwrap());
     s = &s[12..];
 
-    if nonce_len < 0 || nonce_len > 256 || nonce_len as usize > s.len() {
+    if !(0..=256).contains(&nonce_len) || nonce_len as usize > s.len() {
         return Err(MmrError::InvalidData("Bad nonce length.".into()));
     }
     let nonce = s[..nonce_len as usize].to_vec();
@@ -154,7 +154,7 @@ fn parse_common_prefix(s: &[u8]) -> Result<(SnapshotRecord, &[u8])> {
     }
     let signer_id_len = i32::from_be_bytes(s[0..4].try_into().unwrap());
     s = &s[4..];
-    if signer_id_len < 0 || signer_id_len > 1024 || signer_id_len as usize > s.len() {
+    if !(0..=1024).contains(&signer_id_len) || signer_id_len as usize > s.len() {
         return Err(MmrError::InvalidData("Bad signerId length.".into()));
     }
     let signer_id = std::str::from_utf8(&s[..signer_id_len as usize])
@@ -162,8 +162,9 @@ fn parse_common_prefix(s: &[u8]) -> Result<(SnapshotRecord, &[u8])> {
         .to_string();
     let rest = &s[signer_id_len as usize..];
 
-    let created_at = DateTime::<Utc>::from_timestamp_millis(created_ms)
-        .ok_or_else(|| MmrError::InvalidData(format!("Invalid CreatedAt timestamp {created_ms}.")))?;
+    let created_at = DateTime::<Utc>::from_timestamp_millis(created_ms).ok_or_else(|| {
+        MmrError::InvalidData(format!("Invalid CreatedAt timestamp {created_ms}."))
+    })?;
 
     Ok((
         SnapshotRecord {

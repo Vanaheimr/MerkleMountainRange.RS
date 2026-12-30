@@ -2,15 +2,20 @@ use std::fs;
 use std::path::Path;
 
 use crate::error::{MmrError, Result};
+use crate::signing::asn1::{MAX_UNTRUSTED_FILE_BYTES, read_file_bounded};
 use crate::signing::snapshot_record::SnapshotRecord;
 
 const SIGNED_MAGIC: &[u8; 8] = b"VHRSGN01";
 
 /// Snapshot with local signature and optional RFC 3161 timestamp token.
-/// Wire format: Big-Endian, length-prefixed, magic "VHRSGN01".
+/// Wire format: Big-Endian, length-prefixed, magic `"VHRSGN01"`.
+///
+/// Preserves `raw_record_bytes` so verification checks signatures and RFC 3161
+/// tokens over the exact signed `VHRSNAP1` or `VHRSNAP2` bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedSnapshot {
     pub record: SnapshotRecord,
+    pub raw_record_bytes: Vec<u8>,
     pub rfc3161_token: Option<Vec<u8>>,
     pub local_signature_algorithm_oid: String,
     pub local_signature: Vec<u8>,
@@ -18,8 +23,18 @@ pub struct SignedSnapshot {
 }
 
 impl SignedSnapshot {
+    /// Returns the exact signed record bytes (`raw_record_bytes` when populated,
+    /// falling back to `record.to_canonical_bytes()`).
+    pub fn record_bytes(&self) -> Result<Vec<u8>> {
+        if !self.raw_record_bytes.is_empty() {
+            Ok(self.raw_record_bytes.clone())
+        } else {
+            self.record.to_canonical_bytes()
+        }
+    }
+
     pub fn serialize(&self) -> Result<Vec<u8>> {
-        let record = self.record.to_canonical_bytes()?;
+        let record = self.record_bytes()?;
         let alg_bytes = self.local_signature_algorithm_oid.as_bytes();
         let tsa = self.rfc3161_token.as_deref().unwrap_or(&[]);
         let cert = self.signer_certificate_der.as_deref().unwrap_or(&[]);
@@ -68,6 +83,7 @@ impl SignedSnapshot {
 
         Ok(Self {
             record: SnapshotRecord::parse_canonical(record_bytes)?,
+            raw_record_bytes: record_bytes.to_vec(),
             rfc3161_token: if tsa_bytes.is_empty() {
                 None
             } else {
@@ -84,7 +100,7 @@ impl SignedSnapshot {
     }
 
     pub fn read_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let bytes = fs::read(path)?;
+        let bytes = read_file_bounded(path, MAX_UNTRUSTED_FILE_BYTES)?;
         Self::parse(&bytes)
     }
 
@@ -104,7 +120,7 @@ fn read_lp(src: &[u8]) -> Result<(&[u8], &[u8])> {
     if src.len() < 4 {
         return Err(MmrError::InvalidData("Truncated.".into()));
     }
-    let len = i32::from_be_bytes(src[..4].try_into().unwrap());
+    let len = i32::from_be_bytes([src[0], src[1], src[2], src[3]]);
     if len < 0 || (len as usize) > src.len() - 4 {
         return Err(MmrError::InvalidData(format!("Bad length {len}.")));
     }

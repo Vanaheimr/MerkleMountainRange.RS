@@ -115,7 +115,9 @@ impl MerkleMountainRange {
     pub fn compute_root_at(&self, mmr_size: i64) -> Result<Vec<u8>> {
         let guard = self.inner.lock().unwrap();
         if mmr_size < 0 || mmr_size > guard.store.size() || !MmrPosition::is_valid_size(mmr_size) {
-            return Err(MmrError::OutOfRange(format!("Invalid mmr_size {mmr_size}.")));
+            return Err(MmrError::OutOfRange(format!(
+                "Invalid mmr_size {mmr_size}."
+            )));
         }
         self.compute_root_locked(&guard, mmr_size)
     }
@@ -126,7 +128,11 @@ impl MerkleMountainRange {
         for p in peak_positions {
             peak_hashes.push(guard.store.get(p)?);
         }
-        Ok(Self::bag_peaks(self.hasher.as_ref(), mmr_size, &peak_hashes))
+        Ok(Self::bag_peaks(
+            self.hasher.as_ref(),
+            mmr_size,
+            &peak_hashes,
+        ))
     }
 
     pub fn get_peaks(&self) -> Result<Vec<Vec<u8>>> {
@@ -137,7 +143,9 @@ impl MerkleMountainRange {
     pub fn get_peaks_at(&self, mmr_size: i64) -> Result<Vec<Vec<u8>>> {
         let guard = self.inner.lock().unwrap();
         if mmr_size < 0 || mmr_size > guard.store.size() || !MmrPosition::is_valid_size(mmr_size) {
-            return Err(MmrError::OutOfRange(format!("Invalid mmr_size {mmr_size}.")));
+            return Err(MmrError::OutOfRange(format!(
+                "Invalid mmr_size {mmr_size}."
+            )));
         }
         self.get_peaks_locked(&guard, mmr_size)
     }
@@ -204,7 +212,9 @@ impl MerkleMountainRange {
         mmr_size: i64,
     ) -> Result<MmrInclusionProof> {
         if mmr_size < 0 || mmr_size > guard.store.size() || !MmrPosition::is_valid_size(mmr_size) {
-            return Err(MmrError::OutOfRange(format!("Invalid mmr_size {mmr_size}.")));
+            return Err(MmrError::OutOfRange(format!(
+                "Invalid mmr_size {mmr_size}."
+            )));
         }
 
         let leaf_pos = MmrPosition::leaf_index_to_position(leaf_index)?;
@@ -352,13 +362,17 @@ impl MerkleMountainRange {
         new_size: i64,
     ) -> Result<MmrConsistencyProof> {
         if old_size < 0 || old_size > guard.store.size() || !MmrPosition::is_valid_size(old_size) {
-            return Err(MmrError::OutOfRange(format!("Invalid old_size {old_size}.")));
+            return Err(MmrError::OutOfRange(format!(
+                "Invalid old_size {old_size}."
+            )));
         }
         if new_size < old_size
             || new_size > guard.store.size()
             || !MmrPosition::is_valid_size(new_size)
         {
-            return Err(MmrError::OutOfRange(format!("Invalid new_size {new_size}.")));
+            return Err(MmrError::OutOfRange(format!(
+                "Invalid new_size {new_size}."
+            )));
         }
 
         let old_peak_positions = MmrPosition::peaks(old_size);
@@ -418,8 +432,14 @@ impl MerkleMountainRange {
         {
             return false;
         }
-        if proof.old_peaks.iter().any(|p| p.len() != hasher.hash_size())
-            || proof.new_peaks.iter().any(|p| p.len() != hasher.hash_size())
+        if proof
+            .old_peaks
+            .iter()
+            .any(|p| p.len() != hasher.hash_size())
+            || proof
+                .new_peaks
+                .iter()
+                .any(|p| p.len() != hasher.hash_size())
         {
             return false;
         }

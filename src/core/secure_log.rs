@@ -62,6 +62,7 @@ pub struct SecureLog {
     first_frame_offset: u64,
     producers_idx_path: PathBuf,
     max_replay_entries: usize,
+    read_only: bool,
 }
 
 impl SecureLog {
@@ -84,11 +85,13 @@ impl SecureLog {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(dir.join("log.dat"))?;
         let mut idx_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(dir.join("log.idx"))?;
 
         let (actual_format, first_frame_offset) =
@@ -112,16 +115,35 @@ impl SecureLog {
         let header_size = actual_format.header_size() as u64;
 
         let mut offset_buf = [0u8; 8];
+        let mut hdr = vec![0u8; actual_format.header_size()];
+        let mut expected_log_end = first_frame_offset;
+
         while consistent_count > 0 {
             idx_file.seek(SeekFrom::Start(((consistent_count - 1) * 8) as u64))?;
             idx_file.read_exact(&mut offset_buf)?;
             let last_offset = i64::from_be_bytes(offset_buf);
-            if last_offset >= first_frame_offset as i64
-                && (last_offset as u64) + header_size <= log_len
-            {
-                break;
+            if last_offset >= first_frame_offset as i64 {
+                let offset_u64 = last_offset as u64;
+                if let Some(after_hdr) = offset_u64.checked_add(header_size)
+                    && after_hdr <= log_len
+                {
+                    log_file.seek(SeekFrom::Start(offset_u64))?;
+                    if log_file.read_exact(&mut hdr).is_ok()
+                        && let Ok((_, last_payload_len)) = actual_format.decode_header(&hdr)
+                        && last_payload_len >= 0
+                        && let Some(frame_end) = after_hdr.checked_add(last_payload_len as u64)
+                        && frame_end <= log_len
+                    {
+                        expected_log_end = frame_end;
+                        break;
+                    }
+                }
             }
             consistent_count -= 1;
+        }
+
+        if consistent_count == 0 {
+            expected_log_end = first_frame_offset;
         }
 
         let rolled_back = consistent_count < mmr_leaf_count || consistent_count < idx_leaf_count;
@@ -138,33 +160,10 @@ impl SecureLog {
             idx_bytes = expected_idx_len;
         }
 
-        if consistent_count == 0 {
-            if log_len > first_frame_offset {
-                log_file.set_len(first_frame_offset)?;
-                log_file.sync_data()?;
-                log_len = first_frame_offset;
-            }
-        } else {
-            idx_file.seek(SeekFrom::Start(((consistent_count - 1) * 8) as u64))?;
-            idx_file.read_exact(&mut offset_buf)?;
-            let last_offset = i64::from_be_bytes(offset_buf);
-            if last_offset >= first_frame_offset as i64
-                && (last_offset as u64) + header_size <= log_len
-            {
-                let mut hdr = vec![0u8; actual_format.header_size()];
-                log_file.seek(SeekFrom::Start(last_offset as u64))?;
-                log_file.read_exact(&mut hdr)?;
-                let (_, last_payload_len) = actual_format.decode_header(&hdr)?;
-                if last_payload_len >= 0 {
-                    let expected_end =
-                        (last_offset as u64) + header_size + (last_payload_len as u64);
-                    if expected_end < log_len {
-                        log_file.set_len(expected_end)?;
-                        log_file.sync_data()?;
-                        log_len = expected_end;
-                    }
-                }
-            }
+        if log_len > expected_log_end {
+            log_file.set_len(expected_log_end)?;
+            log_file.sync_data()?;
+            log_len = expected_log_end;
         }
 
         if rolled_back && producers_idx_path.exists() {
@@ -174,15 +173,7 @@ impl SecureLog {
         }
 
         let mmr = MerkleMountainRange::new(Box::new(store), actual_hasher)?;
-        let timestamp_source: TimestampSource = options.timestamp_source.unwrap_or_else(|| {
-            Arc::new(|| {
-                let ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as i64;
-                ms * 1000
-            })
-        });
+        let timestamp_source = default_or_custom_timestamp(options.timestamp_source);
 
         Ok(Self {
             io: Mutex::new(SecureLogIo {
@@ -200,7 +191,70 @@ impl SecureLog {
             first_frame_offset,
             producers_idx_path,
             max_replay_entries: options.max_replay_entries,
+            read_only: false,
         })
+    }
+
+    /// Opens an existing `SecureLog` directory strictly read-only.
+    /// Fails if the directory or required files do not exist; never creates or mutates any files.
+    pub fn open_read_only<P: AsRef<Path>>(directory: P, options: SecureLogOptions) -> Result<Self> {
+        let dir = directory.as_ref();
+        if !dir.is_dir() {
+            return Err(MmrError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("SecureLog directory '{}' does not exist.", dir.display()),
+            )));
+        }
+
+        let actual_hasher: Arc<dyn MmrHasher> =
+            options.hasher.unwrap_or_else(|| Arc::new(Sha256MmrHasher));
+        let store = FileMmrStore::open_read_only(dir.join("mmr.dat"), actual_hasher.hash_size())?;
+        let mut log_file = File::open(dir.join("log.dat"))?;
+        let idx_file = File::open(dir.join("log.idx"))?;
+
+        let (actual_format, first_frame_offset) =
+            detect_format_read_only(&mut log_file, options.frame_format)?;
+
+        let mmr_leaf_count = MmrPosition::size_to_leaf_count(store.size())?;
+        let idx_bytes = idx_file.metadata()?.len();
+        if idx_bytes % 8 != 0 {
+            return Err(MmrError::InvalidData(format!(
+                "log.idx length {idx_bytes} is not a multiple of 8 (run recovery)."
+            )));
+        }
+        let idx_leaf_count = (idx_bytes / 8) as i64;
+        if idx_leaf_count != mmr_leaf_count {
+            return Err(MmrError::InvalidData(format!(
+                "Unrecovered SecureLog: mmr.dat has {mmr_leaf_count} leaves while log.idx has {idx_leaf_count} entries."
+            )));
+        }
+
+        let log_len = log_file.metadata()?.len();
+        let mmr = MerkleMountainRange::new(Box::new(store), actual_hasher)?;
+        let timestamp_source = default_or_custom_timestamp(options.timestamp_source);
+
+        Ok(Self {
+            io: Mutex::new(SecureLogIo {
+                log_file,
+                idx_file,
+                log_len,
+                idx_len: idx_bytes,
+                replay: None,
+                pending_replay: VecDeque::new(),
+                pending_replay_index: HashMap::new(),
+            }),
+            mmr,
+            timestamp_source,
+            frame_format: actual_format,
+            first_frame_offset,
+            producers_idx_path: dir.join("producers.idx"),
+            max_replay_entries: options.max_replay_entries,
+            read_only: true,
+        })
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn entry_count(&self) -> i64 {
@@ -228,6 +282,11 @@ impl SecureLog {
     }
 
     pub fn append(&self, payload: &[u8], options: Option<&AppendOptions>) -> Result<AppendResult> {
+        if self.read_only {
+            return Err(MmrError::NotSupported(
+                "SecureLog is opened read-only.".into(),
+            ));
+        }
         let mut io = self.io.lock().unwrap();
         if let Some(existing) = self.try_find_replayed(&mut io, options)? {
             return Ok(existing);
@@ -247,6 +306,11 @@ impl SecureLog {
         payload: &[u8],
         options: Option<&AppendOptions>,
     ) -> Result<AppendResult> {
+        if self.read_only {
+            return Err(MmrError::NotSupported(
+                "SecureLog is opened read-only.".into(),
+            ));
+        }
         let mut io = self.io.lock().unwrap();
         if let Some(existing) = self.try_find_replayed(&mut io, options)? {
             return Ok(existing);
@@ -260,6 +324,11 @@ impl SecureLog {
         &self,
         entries: &[(Vec<u8>, Option<AppendOptions>)],
     ) -> Result<Vec<AppendResult>> {
+        if self.read_only {
+            return Err(MmrError::NotSupported(
+                "SecureLog is opened read-only.".into(),
+            ));
+        }
         let mut io = self.io.lock().unwrap();
         let mut results = Vec::with_capacity(entries.len());
         for (payload, opts) in entries {
@@ -276,6 +345,9 @@ impl SecureLog {
     }
 
     pub fn flush(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
         let mut io = self.io.lock().unwrap();
         self.flush_locked(&mut io)
     }
@@ -299,7 +371,9 @@ impl SecureLog {
 
         let header_size = self.frame_format.header_size();
         if offset < self.first_frame_offset as i64
-            || (offset as u64) + (header_size as u64) > io.log_len
+            || (offset as u64)
+                .checked_add(header_size as u64)
+                .is_none_or(|end| end > io.log_len)
         {
             return Err(MmrError::InvalidData(format!(
                 "Invalid frame offset {offset} for entry {index} (log length {}).",
@@ -454,8 +528,11 @@ impl SecureLog {
         let timestamp = (self.timestamp_source)();
         let header_size = self.frame_format.header_size();
         let mut frame = vec![0u8; header_size + payload.len()];
-        self.frame_format
-            .encode_header(&mut frame[..header_size], timestamp, payload.len() as i32)?;
+        self.frame_format.encode_header(
+            &mut frame[..header_size],
+            timestamp,
+            payload.len() as i32,
+        )?;
         frame[header_size..].copy_from_slice(payload);
 
         let entry_offset = io.log_len;
@@ -466,7 +543,8 @@ impl SecureLog {
         let mmr_res = self.mmr.append(&frame)?;
 
         io.idx_file.seek(SeekFrom::Start(io.idx_len))?;
-        io.idx_file.write_all(&(entry_offset as i64).to_be_bytes())?;
+        io.idx_file
+            .write_all(&(entry_offset as i64).to_be_bytes())?;
         io.idx_len += 8;
 
         Ok(mmr_res)
@@ -478,19 +556,19 @@ impl SecureLog {
         self.mmr.flush()?;
 
         while let Some((opts, leaf_index)) = io.pending_replay.pop_front() {
-            if let Some(ref o) = opts {
-                if let Some(ref pid) = o.producer_id {
-                    if io.replay.is_none() {
-                        io.replay = Some(ReplayProtectionStore::open(
-                            &self.producers_idx_path,
-                            self.max_replay_entries,
-                        )?);
-                    }
-                    io.replay
-                        .as_ref()
-                        .unwrap()
-                        .add(pid, o.producer_sequence, leaf_index)?;
+            if let Some(ref o) = opts
+                && let Some(ref pid) = o.producer_id
+            {
+                if io.replay.is_none() {
+                    io.replay = Some(ReplayProtectionStore::open(
+                        &self.producers_idx_path,
+                        self.max_replay_entries,
+                    )?);
                 }
+                io.replay
+                    .as_ref()
+                    .unwrap()
+                    .add(pid, o.producer_sequence, leaf_index)?;
             }
         }
         io.pending_replay_index.clear();
@@ -498,14 +576,26 @@ impl SecureLog {
     }
 }
 
+fn default_or_custom_timestamp(src: Option<TimestampSource>) -> TimestampSource {
+    src.unwrap_or_else(|| {
+        Arc::new(|| {
+            let ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            ms * 1000
+        })
+    })
+}
+
 fn track_pending_replay(io: &mut SecureLogIo, options: Option<&AppendOptions>, leaf_index: i64) {
     io.pending_replay.push_back((options.cloned(), leaf_index));
-    if let Some(o) = options {
-        if let Some(ref pid) = o.producer_id {
-            io.pending_replay_index
-                .entry((pid.clone(), o.producer_sequence))
-                .or_insert(leaf_index);
-        }
+    if let Some(o) = options
+        && let Some(ref pid) = o.producer_id
+    {
+        io.pending_replay_index
+            .entry((pid.clone(), o.producer_sequence))
+            .or_insert(leaf_index);
     }
 }
 
@@ -515,14 +605,7 @@ fn init_or_detect_format(
 ) -> Result<(Arc<dyn FrameFormat>, u64)> {
     let len = log_file.metadata()?.len();
     if len == 0 {
-        let fmt = requested.unwrap_or_else(DefaultFrameFormat::instance);
-        let mut preamble = [0u8; 16];
-        preamble[..8].copy_from_slice(LOG_MAGIC);
-        preamble[8] = fmt.format_id();
-        log_file.seek(SeekFrom::Start(0))?;
-        log_file.write_all(&preamble)?;
-        log_file.sync_data()?;
-        return Ok((fmt, PREAMBLE_SIZE));
+        return write_preamble(log_file, requested);
     }
 
     let mut peek = [0u8; 16];
@@ -530,28 +613,101 @@ fn init_or_detect_format(
     log_file.seek(SeekFrom::Start(0))?;
     log_file.read_exact(&mut peek[..to_read])?;
 
-    if to_read >= 8 && &peek[..8] == LOG_MAGIC {
+    if len >= PREAMBLE_SIZE && &peek[..8] == LOG_MAGIC {
         let format_id = peek[8];
         let file_fmt = frame_format_by_id(format_id)?;
-        if let Some(req) = requested {
-            if req.format_id() != format_id {
-                return Err(MmrError::InvalidArgument(format!(
-                    "Requested frame format {} (id {}) does not match file's format id {format_id}.",
-                    req.name(),
-                    req.format_id()
-                )));
-            }
+        if let Some(req) = requested
+            && req.format_id() != format_id
+        {
+            return Err(MmrError::InvalidArgument(format!(
+                "Requested frame format {} (id {}) does not match file's format id {format_id}.",
+                req.name(),
+                req.format_id()
+            )));
         }
         return Ok((file_fmt, PREAMBLE_SIZE));
     }
 
-    if let Some(req) = requested {
-        if req.format_id() != DefaultFrameFormat::ID {
-            return Err(MmrError::InvalidArgument(
-                "Legacy log.dat without preamble detected; only DefaultFrameFormat is supported here."
-                    .into(),
+    // Handle truncated VHRLOG01 preamble or truncated < 8B file safely without corrupting offsets
+    if len < PREAMBLE_SIZE {
+        let prefix_len = to_read.min(8);
+        if peek[..prefix_len] == LOG_MAGIC[..prefix_len] || len < 8 {
+            log_file.set_len(0)?;
+            return write_preamble(log_file, requested);
+        }
+    }
+
+    if let Some(req) = requested
+        && req.format_id() != DefaultFrameFormat::ID
+    {
+        return Err(MmrError::InvalidArgument(
+            "Legacy log.dat without preamble detected; only DefaultFrameFormat is supported here."
+                .into(),
+        ));
+    }
+    Ok((DefaultFrameFormat::instance(), 0))
+}
+
+fn write_preamble(
+    log_file: &mut File,
+    requested: Option<Arc<dyn FrameFormat>>,
+) -> Result<(Arc<dyn FrameFormat>, u64)> {
+    let fmt = requested.unwrap_or_else(DefaultFrameFormat::instance);
+    let mut preamble = [0u8; 16];
+    preamble[..8].copy_from_slice(LOG_MAGIC);
+    preamble[8] = fmt.format_id();
+    log_file.seek(SeekFrom::Start(0))?;
+    log_file.write_all(&preamble)?;
+    log_file.sync_data()?;
+    Ok((fmt, PREAMBLE_SIZE))
+}
+
+fn detect_format_read_only(
+    log_file: &mut File,
+    requested: Option<Arc<dyn FrameFormat>>,
+) -> Result<(Arc<dyn FrameFormat>, u64)> {
+    let len = log_file.metadata()?.len();
+    if len == 0 {
+        let fmt = requested.unwrap_or_else(DefaultFrameFormat::instance);
+        return Ok((fmt, 0));
+    }
+
+    let mut peek = [0u8; 16];
+    let to_read = (len as usize).min(16);
+    log_file.seek(SeekFrom::Start(0))?;
+    log_file.read_exact(&mut peek[..to_read])?;
+
+    if len >= PREAMBLE_SIZE && &peek[..8] == LOG_MAGIC {
+        let format_id = peek[8];
+        let file_fmt = frame_format_by_id(format_id)?;
+        if let Some(req) = requested
+            && req.format_id() != format_id
+        {
+            return Err(MmrError::InvalidArgument(format!(
+                "Requested frame format {} (id {}) does not match file's format id {format_id}.",
+                req.name(),
+                req.format_id()
+            )));
+        }
+        return Ok((file_fmt, PREAMBLE_SIZE));
+    }
+
+    if len < PREAMBLE_SIZE {
+        let prefix_len = to_read.min(8);
+        if peek[..prefix_len] == LOG_MAGIC[..prefix_len] || len < 8 {
+            return Err(MmrError::InvalidData(
+                "Truncated log.dat preamble (run recovery).".into(),
             ));
         }
+    }
+
+    if let Some(req) = requested
+        && req.format_id() != DefaultFrameFormat::ID
+    {
+        return Err(MmrError::InvalidArgument(
+            "Legacy log.dat without preamble detected; only DefaultFrameFormat is supported here."
+                .into(),
+        ));
     }
     Ok((DefaultFrameFormat::instance(), 0))
 }

@@ -2,6 +2,7 @@
 //! 128s, 128f, 192s, 192f, 256s, 256f, with standard PKCS#8 and SPKI DER/PEM serialization.
 
 use sha2::{Digest, Sha256, Sha512};
+use zeroize::Zeroize;
 
 use crate::core::hasher::fixed_time_eq;
 use crate::error::{MmrError, Result};
@@ -278,7 +279,14 @@ fn mgf1_sha512(seed: &[u8], out_len: usize) -> Vec<u8> {
 
 // ---------------- WOTS+ ----------------
 
-fn chain(p: &Params, x: &[u8], start: usize, steps: usize, pk_seed: &[u8], adrs: &mut Adrs) -> Vec<u8> {
+fn chain(
+    p: &Params,
+    x: &[u8],
+    start: usize,
+    steps: usize,
+    pk_seed: &[u8],
+    adrs: &mut Adrs,
+) -> Vec<u8> {
     let mut tmp = x.to_vec();
     for j in start..(start + steps) {
         adrs.set_hash(j as u32);
@@ -387,7 +395,14 @@ fn xmss_node(p: &Params, sk_seed: &[u8], i: u32, z: usize, pk_seed: &[u8], adrs:
     t_l(p, pk_seed, &tree_adrs, &[&left, &right])
 }
 
-fn xmss_sign(p: &Params, msg: &[u8], sk_seed: &[u8], idx: u32, pk_seed: &[u8], adrs: &Adrs) -> Vec<u8> {
+fn xmss_sign(
+    p: &Params,
+    msg: &[u8],
+    sk_seed: &[u8],
+    idx: u32,
+    pk_seed: &[u8],
+    adrs: &Adrs,
+) -> Vec<u8> {
     let mut sig_adrs = *adrs;
     sig_adrs.set_type_and_clear(ADRS_WOTS_HASH);
     sig_adrs.set_keypair(idx);
@@ -432,7 +447,14 @@ fn xmss_pk_from_sig(
 
 // ---------------- Hypertree ----------------
 
-fn ht_sign(p: &Params, msg: &[u8], sk_seed: &[u8], pk_seed: &[u8], mut idx_tree: u64, mut idx_leaf: u32) -> Vec<u8> {
+fn ht_sign(
+    p: &Params,
+    msg: &[u8],
+    sk_seed: &[u8],
+    pk_seed: &[u8],
+    mut idx_tree: u64,
+    mut idx_leaf: u32,
+) -> Vec<u8> {
     let mut adrs = Adrs::default();
     adrs.set_layer(0);
     adrs.set_tree(idx_tree);
@@ -541,7 +563,13 @@ fn fors_sign(p: &Params, md: &[u8], sk_seed: &[u8], pk_seed: &[u8], adrs: &Adrs)
     sig
 }
 
-fn fors_pk_from_sig(p: &Params, sig_fors: &[u8], md: &[u8], pk_seed: &[u8], adrs: &Adrs) -> Vec<u8> {
+fn fors_pk_from_sig(
+    p: &Params,
+    sig_fors: &[u8],
+    md: &[u8],
+    pk_seed: &[u8],
+    adrs: &Adrs,
+) -> Vec<u8> {
     let indices = base_2b_bits(md, p.a, p.k);
     let mut roots = Vec::with_capacity(p.k * p.n);
     let entry_len = (1 + p.a) * p.n;
@@ -586,6 +614,13 @@ pub struct SlhDsaKeyPair {
     pk_root: Vec<u8>,
 }
 
+impl Drop for SlhDsaKeyPair {
+    fn drop(&mut self) {
+        self.sk_seed.zeroize();
+        self.sk_prf.zeroize();
+    }
+}
+
 #[derive(Clone)]
 pub struct SlhDsaPublicKey {
     params: Params,
@@ -602,6 +637,7 @@ impl SlhDsaKeyPair {
         let sk_seed = seed_buf[0..params.n].to_vec();
         let sk_prf = seed_buf[params.n..2 * params.n].to_vec();
         let pk_seed = seed_buf[2 * params.n..3 * params.n].to_vec();
+        seed_buf.zeroize();
 
         let mut adrs = Adrs::default();
         adrs.set_layer((params.d - 1) as u32);
@@ -639,6 +675,7 @@ impl SlhDsaKeyPair {
         getrandom::fill(&mut opt_rand)
             .map_err(|e| MmrError::Crypto(format!("CSPRNG failed: {e}")))?;
         let r = prf_msg(p, &self.sk_prf, &opt_rand, &msg_prime);
+        opt_rand.zeroize();
         let digest = h_msg(p, &r, &self.pk_seed, &self.pk_root, &msg_prime);
 
         let (md, idx_tree, idx_leaf) = split_digest(p, &digest);
@@ -650,7 +687,14 @@ impl SlhDsaKeyPair {
 
         let sig_fors = fors_sign(p, md, &self.sk_seed, &self.pk_seed, &fors_adrs);
         let pk_fors = fors_pk_from_sig(p, &sig_fors, md, &self.pk_seed, &fors_adrs);
-        let sig_ht = ht_sign(p, &pk_fors, &self.sk_seed, &self.pk_seed, idx_tree, idx_leaf);
+        let sig_ht = ht_sign(
+            p,
+            &pk_fors,
+            &self.sk_seed,
+            &self.pk_seed,
+            idx_tree,
+            idx_leaf,
+        );
 
         let mut sig = Vec::with_capacity(p.sig_len());
         sig.extend_from_slice(&r);
@@ -659,7 +703,7 @@ impl SlhDsaKeyPair {
         Ok(sig)
     }
 
-    pub fn to_pkcs8_pem(&self) -> Result<String> {
+    pub fn to_pkcs8_der(&self) -> Result<Vec<u8>> {
         let mut raw_sk = Vec::with_capacity(self.params.n * 4);
         raw_sk.extend_from_slice(&self.sk_seed);
         raw_sk.extend_from_slice(&self.sk_prf);
@@ -671,7 +715,15 @@ impl SlhDsaKeyPair {
             der_algorithm_identifier(self.params.alg.oid(), false)?,
             der_octet_string(&raw_sk),
         ]);
-        Ok(encode_pem("PRIVATE KEY", &der))
+        raw_sk.zeroize();
+        Ok(der)
+    }
+
+    pub fn to_pkcs8_pem(&self) -> Result<String> {
+        let mut der = self.to_pkcs8_der()?;
+        let pem = encode_pem("PRIVATE KEY", &der);
+        der.zeroize();
+        Ok(pem)
     }
 
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self> {
@@ -693,23 +745,28 @@ impl SlhDsaKeyPair {
             return Err(MmrError::InvalidData("PKCS#8 SEQUENCE too short.".into()));
         }
         let alg_fields = fields[1].children()?;
-        let oid = decode_oid(alg_fields[0].content)?;
+        let alg_oid_node = alg_fields
+            .first()
+            .ok_or_else(|| MmrError::InvalidData("PKCS#8 empty AlgorithmIdentifier.".into()))?;
+        let oid = decode_oid(alg_oid_node.content)?;
         let alg = SignatureAlgorithm::from_oid(&oid)
             .filter(|a| a.is_slh_dsa())
             .ok_or_else(|| MmrError::NotSupported(format!("Not an SLH-DSA OID: {oid}")))?;
         let params = Params::for_alg(alg)?;
 
         if fields[2].tag != TAG_OCTET_STRING {
-            return Err(MmrError::InvalidData("PKCS#8 missing privateKey OCTET STRING.".into()));
+            return Err(MmrError::InvalidData(
+                "PKCS#8 missing privateKey OCTET STRING.".into(),
+            ));
         }
         let mut raw = fields[2].content;
         // Accept both raw 4*n bytes (RFC 9909 / OpenSSL 3.5) and wrapped OCTET STRING (legacy BC)
-        if raw.len() != params.n * 4 {
-            if let Ok(inner) = parse_der(raw) {
-                if inner.tag == TAG_OCTET_STRING && inner.content.len() == params.n * 4 {
-                    raw = inner.content;
-                }
-            }
+        if raw.len() != params.n * 4
+            && let Ok(inner) = parse_der(raw)
+            && inner.tag == TAG_OCTET_STRING
+            && inner.content.len() == params.n * 4
+        {
+            raw = inner.content;
         }
         if raw.len() != params.n * 4 {
             return Err(MmrError::InvalidData(format!(
@@ -758,19 +815,30 @@ impl SlhDsaPublicKey {
         fors_adrs.set_keypair(idx_leaf);
 
         let pk_fors = fors_pk_from_sig(p, sig_fors, md, &self.pk_seed, &fors_adrs);
-        ht_verify(p, &pk_fors, sig_ht, &self.pk_seed, idx_tree, idx_leaf, &self.pk_root)
+        ht_verify(
+            p,
+            &pk_fors,
+            sig_ht,
+            &self.pk_seed,
+            idx_tree,
+            idx_leaf,
+            &self.pk_root,
+        )
     }
 
-    pub fn to_spki_pem(&self) -> Result<String> {
+    pub fn to_spki_der(&self) -> Result<Vec<u8>> {
         let mut raw_pk = Vec::with_capacity(self.params.n * 2);
         raw_pk.extend_from_slice(&self.pk_seed);
         raw_pk.extend_from_slice(&self.pk_root);
 
-        let der = der_sequence(&[
+        Ok(der_sequence(&[
             der_algorithm_identifier(self.params.alg.oid(), false)?,
             der_bit_string(&raw_pk),
-        ]);
-        Ok(encode_pem("PUBLIC KEY", &der))
+        ]))
+    }
+
+    pub fn to_spki_pem(&self) -> Result<String> {
+        Ok(encode_pem("PUBLIC KEY", &self.to_spki_der()?))
     }
 
     pub fn from_spki_pem(pem: &str) -> Result<Self> {
@@ -792,14 +860,19 @@ impl SlhDsaPublicKey {
             return Err(MmrError::InvalidData("Invalid SPKI structure.".into()));
         }
         let alg_fields = fields[0].children()?;
-        let oid = decode_oid(alg_fields[0].content)?;
+        let alg_oid_node = alg_fields
+            .first()
+            .ok_or_else(|| MmrError::InvalidData("SPKI empty AlgorithmIdentifier.".into()))?;
+        let oid = decode_oid(alg_oid_node.content)?;
         let alg = SignatureAlgorithm::from_oid(&oid)
             .filter(|a| a.is_slh_dsa())
             .ok_or_else(|| MmrError::NotSupported(format!("Not an SLH-DSA OID: {oid}")))?;
         let params = Params::for_alg(alg)?;
 
         if fields[1].content[0] != 0 {
-            return Err(MmrError::InvalidData("Unexpected unused bits in SPKI BIT STRING.".into()));
+            return Err(MmrError::InvalidData(
+                "Unexpected unused bits in SPKI BIT STRING.".into(),
+            ));
         }
         let raw = &fields[1].content[1..];
         if raw.len() != params.n * 2 {

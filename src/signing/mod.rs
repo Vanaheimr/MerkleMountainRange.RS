@@ -1,6 +1,7 @@
 pub mod algorithm;
 pub mod asn1;
 pub mod ers;
+pub mod hybrid;
 pub mod local_signer;
 pub mod rfc3161;
 pub mod signed_snapshot;
