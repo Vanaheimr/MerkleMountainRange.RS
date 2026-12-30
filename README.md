@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/Vanaheimr/MerkleMountainRange.RS/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanaheimr/MerkleMountainRange.RS/actions/workflows/ci.yml)
 [![Nightly](https://github.com/Vanaheimr/MerkleMountainRange.RS/actions/workflows/nightly.yml/badge.svg)](https://github.com/Vanaheimr/MerkleMountainRange.RS/actions/workflows/nightly.yml)
+[![Conformance CI](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml)
 
 Wire-format compatible Rust port of [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET) for tamper-evident append-only logs.
 
@@ -14,6 +15,17 @@ Wire-format compatible Rust port of [Vanaheimr/MerkleMountainRange.NET](https://
 - **RFC 4998 ERS**: `EvidenceRecord` with DER IMPLICIT tagging, §5.1 time-stamp renewal, §5.2 hash-tree renewal, monotonicity and renewal-before-expiry checks.
 - **CLI (`vmmr`)**: `selftest`, `info`, `verify`, `sign`, `verify-snapshot`, `keygen`, `ers` with `--json`, `--quiet`, `--verbose` flags.
 
+
+## Conformance & Interoperability
+
+Cross-implementation binary wire-format compatibility, frozen golden test vectors, 14-algorithm cryptographic cross-verification, RFC 3161 / RFC 4998 ERS interop, OpenSSL CLI checks, and comparative benchmarks are verified continuously in: **[Vanaheimr/MMRConformanceTests](https://github.com/Vanaheimr/MMRConformanceTests)** 
+
+Sibling implementations tested for byte-for-byte interoperability:
+
+- **C# / .NET 11**: [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET)
+- **TypeScript**: [Vanaheimr/MerkleMountainRange.TS](https://github.com/Vanaheimr/MerkleMountainRange.TS)
+
+
 ## Build & Test
 
 ```bash
@@ -21,14 +33,3 @@ cargo build --release
 cargo test
 cargo run --release --bin vmmr -- selftest
 ```
-
-## Conformance & Interoperability
-
-Cross-implementation binary wire-format compatibility, frozen golden test vectors, 14-algorithm cryptographic cross-verification, RFC 3161 / RFC 4998 ERS interop, OpenSSL CLI checks, and comparative benchmarks are verified continuously in:
-
-- **[Vanaheimr/MMRConformanceTests](https://github.com/Vanaheimr/MMRConformanceTests)** [![Conformance CI](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml)
-
-Sibling implementations tested for byte-for-byte interoperability:
-
-- **C# / .NET 11**: [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET)
-- **TypeScript**: [Vanaheimr/MerkleMountainRange.TS](https://github.com/Vanaheimr/MerkleMountainRange.TS)
