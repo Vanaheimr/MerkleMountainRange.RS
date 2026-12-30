@@ -295,6 +295,10 @@ impl SoftwareLocalSigner {
             SignatureAlgorithm::MlDsa44 => {
                 if let Ok(sk) = MlSigningKey::<MlDsa44>::from_pkcs8_der(der) {
                     SignerKey::MlDsa44(Box::new(sk))
+                } else if let Some(norm) = normalize_ml_dsa_seed_pkcs8(der)
+                    && let Ok(sk) = MlSigningKey::<MlDsa44>::from_pkcs8_der(&norm)
+                {
+                    SignerKey::MlDsa44(Box::new(sk))
                 } else {
                     let esk = ExpandedSigningKey::<MlDsa44>::from_pkcs8_der(der)
                         .map_err(|e| MmrError::Crypto(format!("ML-DSA-44 PKCS#8 error: {e}")))?;
@@ -304,6 +308,10 @@ impl SoftwareLocalSigner {
             SignatureAlgorithm::MlDsa65 => {
                 if let Ok(sk) = MlSigningKey::<MlDsa65>::from_pkcs8_der(der) {
                     SignerKey::MlDsa65(Box::new(sk))
+                } else if let Some(norm) = normalize_ml_dsa_seed_pkcs8(der)
+                    && let Ok(sk) = MlSigningKey::<MlDsa65>::from_pkcs8_der(&norm)
+                {
+                    SignerKey::MlDsa65(Box::new(sk))
                 } else {
                     let esk = ExpandedSigningKey::<MlDsa65>::from_pkcs8_der(der)
                         .map_err(|e| MmrError::Crypto(format!("ML-DSA-65 PKCS#8 error: {e}")))?;
@@ -312,6 +320,10 @@ impl SoftwareLocalSigner {
             }
             SignatureAlgorithm::MlDsa87 => {
                 if let Ok(sk) = MlSigningKey::<MlDsa87>::from_pkcs8_der(der) {
+                    SignerKey::MlDsa87(Box::new(sk))
+                } else if let Some(norm) = normalize_ml_dsa_seed_pkcs8(der)
+                    && let Ok(sk) = MlSigningKey::<MlDsa87>::from_pkcs8_der(&norm)
+                {
                     SignerKey::MlDsa87(Box::new(sk))
                 } else {
                     let esk = ExpandedSigningKey::<MlDsa87>::from_pkcs8_der(der)
@@ -592,6 +604,48 @@ fn encode_ed448_spki_pem(vk: &ed448::VerifyingKey) -> Result<String> {
         der_bit_string(vk.as_ref()),
     ]);
     Ok(encode_pem("PUBLIC KEY", &der))
+}
+
+/// Normalizes RFC 9881 `both` (`SEQUENCE { seed OCTET STRING(32B), expandedKey OCTET STRING }`)
+/// or raw 32-byte ML-DSA PKCS#8 keys (e.g., exported by BouncyCastle 2.7 on macOS/.NET) into
+/// the compact RFC 9881 `[0] IMPLICIT` seed-only PKCS#8 DER accepted by `ml_dsa::SigningKey`.
+fn normalize_ml_dsa_seed_pkcs8(der: &[u8]) -> Option<Vec<u8>> {
+    let root = parse_der(der).ok()?;
+    let fields = root.children().ok()?;
+    if fields.len() < 3 || fields[2].tag != TAG_OCTET_STRING {
+        return None;
+    }
+    let alg_id_raw = fields[1].raw.to_vec();
+    let inner = fields[2].content;
+
+    let seed: &[u8] = if inner.len() == 32 {
+        inner
+    } else if let Ok(node) = parse_der(inner) {
+        if node.tag == TAG_SEQUENCE {
+            let parts = node.children().ok()?;
+            if !parts.is_empty() && parts[0].tag == TAG_OCTET_STRING && parts[0].content.len() == 32
+            {
+                parts[0].content
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let mut seed_tagged = Vec::with_capacity(34);
+    seed_tagged.push(0x80); // [0] IMPLICIT OCTET STRING
+    seed_tagged.push(32);
+    seed_tagged.extend_from_slice(seed);
+
+    Some(der_sequence(&[
+        der_integer_u64(0),
+        alg_id_raw,
+        der_octet_string(&seed_tagged),
+    ]))
 }
 
 pub fn load_first_cert_der_from_pem_file<P: AsRef<Path>>(path: P) -> Result<Vec<u8>> {
