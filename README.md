@@ -4,7 +4,7 @@
 [![Nightly](https://github.com/Vanaheimr/MerkleMountainRange.RS/actions/workflows/nightly.yml/badge.svg)](https://github.com/Vanaheimr/MerkleMountainRange.RS/actions/workflows/nightly.yml)
 [![Conformance CI](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanaheimr/MMRConformanceTests/actions/workflows/ci.yml)
 
-Append-only Merkle Mountain Range (MMR) library for tamper-evident log files for Rust with ECDSA/EdDSA/Post-Quantum signatures, RFC 3161 trusted timestamping, and RFC 4998 long-term validation.
+Append-only Merkle Mountain Range (MMR) library for tamper-evident append-only log files with ECDSA/EdDSA/Post-Quantum signatures, RFC 3161 trusted timestamping, and RFC 4998 long-term validation.
 
 
 ## Features
