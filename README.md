@@ -21,10 +21,11 @@ Append-only Merkle Mountain Range (MMR) library for tamper-evident append-only l
 
 Cross-implementation binary wire-format compatibility, frozen golden test vectors, 14-algorithm cryptographic cross-verification, RFC 3161 / RFC 4998 ERS interop, OpenSSL CLI checks, and comparative benchmarks are verified continuously in: **[Vanaheimr/MMRConformanceTests](https://github.com/Vanaheimr/MMRConformanceTests)** 
 
-Sibling implementations tested for byte-for-byte interoperability:
+Sibling implementations & tools tested for byte-for-byte interoperability:
 
 - **C# / .NET 11**: [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET)
 - **TypeScript**: [Vanaheimr/MerkleMountainRange.TS](https://github.com/Vanaheimr/MerkleMountainRange.TS)
+- **Browser Validator WebApp**: [Vanaheimr/MMRValidator](https://github.com/Vanaheimr/MMRValidator) ([Live Demo](https://vanaheimr.github.io/MMRValidator/))
 
 
 ## Build & Test
