@@ -447,3 +447,184 @@ fn cli_hybrid_keygen_sign_verify_and_ers_json_flag_order_and_revocation() {
     ]);
     assert_eq!(rc_ers_rev, 2);
 }
+
+#[test]
+fn cli_prove_and_verify_proof_vhrprf01() {
+    let tmp = TempDir::new().unwrap();
+    let missing = tmp.path().join("missing-log");
+    let (rc_missing, _, _) = run_vmmr(&["prove", missing.to_str().unwrap(), "--leaf", "0"]);
+    assert_eq!(rc_missing, 1);
+    assert!(!missing.exists(), "vmmr prove must open strictly read-only");
+
+    let log_dir = tmp.path().join("prooflog");
+    let log_s = log_dir.to_str().unwrap();
+    let mut roots_by_size = std::collections::BTreeMap::new();
+    for i in 0..7 {
+        let (rc, out, err) = run_vmmr(&[
+            "append",
+            log_s,
+            "--data",
+            &format!("proof-entry-{i}"),
+            "--json",
+        ]);
+        assert_eq!(rc, 0, "append {i} failed: {err}");
+        let j: Value = serde_json::from_str(&out).unwrap();
+        roots_by_size.insert(
+            j["MmrSize"].as_i64().unwrap(),
+            j["Root"].as_str().unwrap().to_string(),
+        );
+    }
+    let final_size = *roots_by_size.keys().last().unwrap();
+    let final_root = roots_by_size[&final_size].clone();
+    let hist_size = 4i64; // 3 leaves -> MMR size 4
+    let hist_root = roots_by_size[&hist_size].clone();
+
+    // 1. Inclusion proof (current size) -> file -> offline verify-proof
+    let inc_path = tmp.path().join("inc-3.json");
+    let (rc, out, err) = run_vmmr(&[
+        "prove",
+        log_s,
+        "--leaf",
+        "3",
+        "--out",
+        inc_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(rc, 0, "prove inclusion failed: {err}");
+    let inc_json: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(inc_json["Format"], "VHRPRF01");
+    assert_eq!(inc_json["Type"], "inclusion");
+    assert_eq!(inc_json["LeafIndex"], 3);
+    assert_eq!(inc_json["LeafPosition"], 5);
+    assert_eq!(inc_json["MmrSize"], final_size);
+    assert_eq!(inc_json["Root"], final_root);
+
+    let (rc_v, out_v, err_v) = run_vmmr(&[
+        "--json",
+        "verify-proof",
+        inc_path.to_str().unwrap(),
+        "--root",
+        &final_root,
+    ]);
+    assert_eq!(rc_v, 0, "verify-proof inclusion failed: {err_v}");
+    let jv: Value = serde_json::from_str(&out_v).unwrap();
+    assert_eq!(jv["Command"], "verify-proof");
+    assert_eq!(jv["Type"], "inclusion");
+    assert_eq!(jv["Verified"], true);
+    assert_eq!(jv["LeafIndex"], 3);
+    assert_eq!(jv["LeafPosition"], 5);
+    assert_eq!(jv["MmrSize"], final_size);
+    assert_eq!(jv["ExpectedRoot"], final_root);
+
+    // Wrong --root MUST fail with exit code 1
+    let wrong_root = "00".repeat(32);
+    let (rc_bad_root, out_bad_root, _) = run_vmmr(&[
+        "verify-proof",
+        inc_path.to_str().unwrap(),
+        "--root",
+        &wrong_root,
+        "--json",
+    ]);
+    assert_eq!(rc_bad_root, 1);
+    let j_bad: Value = serde_json::from_str(&out_bad_root).unwrap();
+    assert_eq!(j_bad["Verified"], false);
+
+    // Tampered proof file MUST fail with exit code 1
+    let mut tampered = inc_json.clone();
+    tampered["LeafHash"] = Value::String("FF".repeat(32));
+    let tampered_path = tmp.path().join("inc-tampered.json");
+    fs::write(
+        &tampered_path,
+        serde_json::to_string_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    let (rc_tamp, _, _) = run_vmmr(&["verify-proof", tampered_path.to_str().unwrap(), "--json"]);
+    assert_eq!(rc_tamp, 1);
+
+    // 2. Historical inclusion proof (--at-size)
+    let hist_inc_path = tmp.path().join("inc-hist.json");
+    let (rc_h, _, err_h) = run_vmmr(&[
+        "prove",
+        log_s,
+        "--leaf",
+        "1",
+        "--at-size",
+        &hist_size.to_string(),
+        "--out",
+        hist_inc_path.to_str().unwrap(),
+    ]);
+    assert_eq!(rc_h, 0, "prove historical failed: {err_h}");
+    let (rc_hv, out_hv, _) = run_vmmr(&[
+        "verify-proof",
+        hist_inc_path.to_str().unwrap(),
+        "--root",
+        &hist_root,
+        "--json",
+    ]);
+    assert_eq!(rc_hv, 0);
+    let jhv: Value = serde_json::from_str(&out_hv).unwrap();
+    assert_eq!(jhv["Verified"], true);
+    assert_eq!(jhv["MmrSize"], hist_size);
+
+    // 3. Consistency proof (--consistency --from-size ... --to-size ...)
+    let cons_path = tmp.path().join("cons.json");
+    let (rc_c, out_c, err_c) = run_vmmr(&[
+        "prove",
+        log_s,
+        "--consistency",
+        "--from-size",
+        &hist_size.to_string(),
+        "--to-size",
+        &final_size.to_string(),
+        "--out",
+        cons_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(rc_c, 0, "prove consistency failed: {err_c}");
+    let cons_json: Value = serde_json::from_str(&out_c).unwrap();
+    assert_eq!(cons_json["Format"], "VHRPRF01");
+    assert_eq!(cons_json["Type"], "consistency");
+    assert_eq!(cons_json["OldSize"], hist_size);
+    assert_eq!(cons_json["NewSize"], final_size);
+    assert_eq!(cons_json["OldRoot"], hist_root);
+    assert_eq!(cons_json["NewRoot"], final_root);
+
+    let (rc_cv, out_cv, err_cv) = run_vmmr(&[
+        "verify-proof",
+        cons_path.to_str().unwrap(),
+        "--old-root",
+        &hist_root,
+        "--new-root",
+        &final_root,
+        "--json",
+    ]);
+    assert_eq!(rc_cv, 0, "verify-proof consistency failed: {err_cv}");
+    let jcv: Value = serde_json::from_str(&out_cv).unwrap();
+    assert_eq!(jcv["Command"], "verify-proof");
+    assert_eq!(jcv["Type"], "consistency");
+    assert_eq!(jcv["Verified"], true);
+    assert_eq!(jcv["OldSize"], hist_size);
+    assert_eq!(jcv["NewSize"], final_size);
+    assert_eq!(jcv["OldRoot"], hist_root);
+    assert_eq!(jcv["NewRoot"], final_root);
+
+    // Wrong --new-root MUST fail with exit code 1
+    let (rc_cbad, _, _) = run_vmmr(&[
+        "verify-proof",
+        cons_path.to_str().unwrap(),
+        "--old-root",
+        &hist_root,
+        "--new-root",
+        &wrong_root,
+    ]);
+    assert_eq!(rc_cbad, 1);
+
+    // Invalid hex for --root MUST exit 2
+    let (rc_bad_hex, _, _) = run_vmmr(&[
+        "verify-proof",
+        inc_path.to_str().unwrap(),
+        "--root",
+        "not-valid-hex!",
+    ]);
+    assert_eq!(rc_bad_hex, 2);
+}

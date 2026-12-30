@@ -16,6 +16,7 @@ use crate::error::{MmrError, Result};
 
 const LOG_MAGIC: &[u8; 8] = b"VHRLOG01";
 const PREAMBLE_SIZE: u64 = 16;
+const WRITER_LOCK_FILE: &str = ".vmmr.lock";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
@@ -52,6 +53,19 @@ struct SecureLogIo {
     pending_replay_index: HashMap<(String, i64), i64>,
 }
 
+struct WriterLockGuard {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl Drop for WriterLockGuard {
+    fn drop(&mut self) {
+        // Release the OS file handle first (required on Windows before removing the file).
+        self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 /// Tamper-evident append-only log backed by `log.dat`, `log.idx`, `mmr.dat`,
 /// and optional `producers.idx` with full 3-file power-loss recovery.
 pub struct SecureLog {
@@ -63,6 +77,8 @@ pub struct SecureLog {
     producers_idx_path: PathBuf,
     max_replay_entries: usize,
     read_only: bool,
+    // Declared last so `io` and `mmr` flush & close before the OS writer lock is released on Drop.
+    _writer_lock: Option<WriterLockGuard>,
 }
 
 impl SecureLog {
@@ -76,6 +92,44 @@ impl SecureLog {
     ) -> Result<Self> {
         let dir = directory.as_ref();
         fs::create_dir_all(dir)?;
+
+        // Acquire a non-blocking exclusive OS file lock on a dedicated `.vmmr.lock` file so
+        // concurrent read-write openers fail immediately while `open_read_only()` readers can
+        // still read `mmr.dat`, `log.dat`, and `log.idx` cleanly on Windows, Linux, and macOS.
+        // We also write JSON `{ "pid": ... }` for cross-implementation stale-lock interop with
+        // Node.js/TypeScript and remove the file cleanly on Drop.
+        let lock_path = dir.join(WRITER_LOCK_FILE);
+        let mut lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(MmrError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "SecureLog directory '{}' is already locked by another writer.",
+                        dir.display()
+                    ),
+                )));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(MmrError::Io(e)),
+        }
+        let _ = lock_file.set_len(0);
+        let _ = lock_file.seek(SeekFrom::Start(0));
+        let _ = writeln!(
+            lock_file,
+            "{{\"pid\":{},\"impl\":\"rust\"}}",
+            std::process::id()
+        );
+        let _ = lock_file.flush();
+        let writer_lock = WriterLockGuard {
+            file: Some(lock_file),
+            path: lock_path,
+        };
 
         let actual_hasher: Arc<dyn MmrHasher> =
             options.hasher.unwrap_or_else(|| Arc::new(Sha256MmrHasher));
@@ -192,6 +246,7 @@ impl SecureLog {
             producers_idx_path,
             max_replay_entries: options.max_replay_entries,
             read_only: false,
+            _writer_lock: Some(writer_lock),
         })
     }
 
@@ -250,6 +305,7 @@ impl SecureLog {
             producers_idx_path: dir.join("producers.idx"),
             max_replay_entries: options.max_replay_entries,
             read_only: true,
+            _writer_lock: None,
         })
     }
 
@@ -436,12 +492,33 @@ impl SecureLog {
         self.mmr.create_inclusion_proof(index)
     }
 
+    pub fn create_inclusion_proof_at(
+        &self,
+        index: i64,
+        mmr_size: i64,
+    ) -> Result<MmrInclusionProof> {
+        self.mmr.create_inclusion_proof_at(index, mmr_size)
+    }
+
     pub fn create_consistency_proof(&self, old_size: i64) -> Result<MmrConsistencyProof> {
         self.mmr.create_consistency_proof(old_size)
     }
 
+    pub fn create_consistency_proof_between(
+        &self,
+        old_size: i64,
+        new_size: i64,
+    ) -> Result<MmrConsistencyProof> {
+        self.mmr
+            .create_consistency_proof_between(old_size, new_size)
+    }
+
     pub fn compute_root(&self) -> Result<Vec<u8>> {
         self.mmr.compute_root()
+    }
+
+    pub fn compute_root_at(&self, mmr_size: i64) -> Result<Vec<u8>> {
+        self.mmr.compute_root_at(mmr_size)
     }
 
     pub fn current_snapshot(&self) -> Result<Snapshot> {

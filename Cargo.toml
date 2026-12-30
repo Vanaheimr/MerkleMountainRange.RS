@@ -2,7 +2,7 @@
 name = "vanaheimr-mmr"
 version = "1.0.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "Apache-2.0"
 authors = ["GraphDefined GmbH"]
 repository = "https://github.com/Vanaheimr/MerkleMountainRange.RS"
@@ -57,3 +57,4 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"], o
 
 [dev-dependencies]
 tempfile = "3"
+serde_json = "1.0"

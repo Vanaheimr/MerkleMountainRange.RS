@@ -13,10 +13,11 @@ use crate::signing::asn1::{
     parse_pem_blocks,
 };
 
-#[derive(Debug, Clone, Copy)]
-struct Params {
+/// FIPS 205 SLH-DSA-SHA2 parameter set descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlhDsaParams {
     alg: SignatureAlgorithm,
-    n: usize,
+    pub n: usize,
     h: usize,
     d: usize,
     hp: usize,
@@ -29,8 +30,10 @@ struct Params {
     use_sha512: bool,
 }
 
-impl Params {
-    fn for_alg(alg: SignatureAlgorithm) -> Result<Self> {
+type Params = SlhDsaParams;
+
+impl SlhDsaParams {
+    pub fn for_alg(alg: SignatureAlgorithm) -> Result<Self> {
         let (n, h, d, hp, a, k, m, use_sha512) = match alg {
             SignatureAlgorithm::SlhDsaSha2_128s => (16, 63, 7, 9, 12, 14, 30, false),
             SignatureAlgorithm::SlhDsaSha2_128f => (16, 66, 22, 3, 6, 33, 34, false),
@@ -62,7 +65,11 @@ impl Params {
         })
     }
 
-    fn sig_len(&self) -> usize {
+    pub fn algorithm(&self) -> SignatureAlgorithm {
+        self.alg
+    }
+
+    pub fn sig_len(&self) -> usize {
         self.n * (1 + self.k * (1 + self.a) + self.h + self.d * self.len)
     }
 }
@@ -630,29 +637,87 @@ pub struct SlhDsaPublicKey {
 
 impl SlhDsaKeyPair {
     pub fn generate(alg: SignatureAlgorithm) -> Result<Self> {
-        let params = Params::for_alg(alg)?;
+        let params = SlhDsaParams::for_alg(alg)?;
         let mut seed_buf = vec![0u8; params.n * 3];
         getrandom::fill(&mut seed_buf)
             .map_err(|e| MmrError::Crypto(format!("CSPRNG failed: {e}")))?;
-        let sk_seed = seed_buf[0..params.n].to_vec();
-        let sk_prf = seed_buf[params.n..2 * params.n].to_vec();
-        let pk_seed = seed_buf[2 * params.n..3 * params.n].to_vec();
+        let res = Self::from_seeds(
+            params,
+            &seed_buf[0..params.n],
+            &seed_buf[params.n..2 * params.n],
+            &seed_buf[2 * params.n..3 * params.n],
+        );
         seed_buf.zeroize();
+        res
+    }
 
+    /// FIPS 205 Algorithm 21 (`slh_keygen_internal`): deterministic key generation from seeds.
+    pub fn from_seeds(
+        params: SlhDsaParams,
+        sk_seed: &[u8],
+        sk_prf: &[u8],
+        pk_seed: &[u8],
+    ) -> Result<Self> {
+        if sk_seed.len() != params.n || sk_prf.len() != params.n || pk_seed.len() != params.n {
+            return Err(MmrError::InvalidArgument(format!(
+                "SLH-DSA seeds must each be {} bytes.",
+                params.n
+            )));
+        }
         let mut adrs = Adrs::default();
         adrs.set_layer((params.d - 1) as u32);
-        let pk_root = xmss_node(&params, &sk_seed, 0, params.hp, &pk_seed, &adrs);
+        let pk_root = xmss_node(&params, sk_seed, 0, params.hp, pk_seed, &adrs);
         Ok(Self {
             params,
-            sk_seed,
-            sk_prf,
-            pk_seed,
+            sk_seed: sk_seed.to_vec(),
+            sk_prf: sk_prf.to_vec(),
+            pk_seed: pk_seed.to_vec(),
             pk_root,
         })
     }
 
+    /// Constructs a keypair from raw FIPS 205 private key bytes (`SK.seed || SK.prf || PK.seed || PK.root`).
+    pub fn from_sk_bytes(params: SlhDsaParams, sk: &[u8]) -> Result<Self> {
+        if sk.len() != 4 * params.n {
+            return Err(MmrError::InvalidArgument(format!(
+                "Invalid SLH-DSA private key length {} (expected {}).",
+                sk.len(),
+                4 * params.n
+            )));
+        }
+        Ok(Self {
+            params,
+            sk_seed: sk[0..params.n].to_vec(),
+            sk_prf: sk[params.n..2 * params.n].to_vec(),
+            pk_seed: sk[2 * params.n..3 * params.n].to_vec(),
+            pk_root: sk[3 * params.n..4 * params.n].to_vec(),
+        })
+    }
+
+    pub fn params(&self) -> SlhDsaParams {
+        self.params
+    }
+
     pub fn algorithm(&self) -> SignatureAlgorithm {
         self.params.alg
+    }
+
+    /// Raw FIPS 205 public key bytes (`PK.seed || PK.root`, length `2 * n`).
+    pub fn pk_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.params.n * 2);
+        out.extend_from_slice(&self.pk_seed);
+        out.extend_from_slice(&self.pk_root);
+        out
+    }
+
+    /// Raw FIPS 205 private key bytes (`SK.seed || SK.prf || PK.seed || PK.root`, length `4 * n`).
+    pub fn sk_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.params.n * 4);
+        out.extend_from_slice(&self.sk_seed);
+        out.extend_from_slice(&self.sk_prf);
+        out.extend_from_slice(&self.pk_seed);
+        out.extend_from_slice(&self.pk_root);
+        out
     }
 
     pub fn public_key(&self) -> SlhDsaPublicKey {
@@ -664,18 +729,60 @@ impl SlhDsaKeyPair {
     }
 
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
-        let p = &self.params;
-        // FIPS 205 Algorithm 22: pure SLH-DSA with empty context -> M' = [0x00, 0x00] || M
-        let mut msg_prime = Vec::with_capacity(2 + message.len());
-        msg_prime.push(0x00);
-        msg_prime.push(0x00);
-        msg_prime.extend_from_slice(message);
-
-        let mut opt_rand = vec![0u8; p.n];
+        let mut opt_rand = vec![0u8; self.params.n];
         getrandom::fill(&mut opt_rand)
             .map_err(|e| MmrError::Crypto(format!("CSPRNG failed: {e}")))?;
-        let r = prf_msg(p, &self.sk_prf, &opt_rand, &msg_prime);
+        let res = self.sign_pure_with_opt_rand(message, &[], &opt_rand);
         opt_rand.zeroize();
+        res
+    }
+
+    /// FIPS 205 Algorithm 22 (`slh_sign`) in deterministic pure mode (`opt_rand = PK.seed`).
+    pub fn sign_deterministic(&self, message: &[u8], context: &[u8]) -> Result<Vec<u8>> {
+        self.sign_pure_with_opt_rand(message, context, &self.pk_seed)
+    }
+
+    /// FIPS 205 Algorithm 24 (`slh_verify`) in pure mode with explicit context string.
+    pub fn verify_with_context(
+        params: SlhDsaParams,
+        pk: &[u8],
+        message: &[u8],
+        context: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        if pk.len() != 2 * params.n {
+            return false;
+        }
+        verify_pure_raw(
+            &params,
+            &pk[..params.n],
+            &pk[params.n..],
+            message,
+            context,
+            signature,
+        )
+    }
+
+    fn sign_pure_with_opt_rand(
+        &self,
+        message: &[u8],
+        context: &[u8],
+        opt_rand: &[u8],
+    ) -> Result<Vec<u8>> {
+        if context.len() > 255 {
+            return Err(MmrError::InvalidArgument(
+                "SLH-DSA context length exceeds 255 bytes.".into(),
+            ));
+        }
+        let p = &self.params;
+        // FIPS 205 Algorithm 22: pure SLH-DSA -> M' = [0x00, len(ctx)] || ctx || M
+        let mut msg_prime = Vec::with_capacity(2 + context.len() + message.len());
+        msg_prime.push(0x00);
+        msg_prime.push(context.len() as u8);
+        msg_prime.extend_from_slice(context);
+        msg_prime.extend_from_slice(message);
+
+        let r = prf_msg(p, &self.sk_prf, opt_rand, &msg_prime);
         let digest = h_msg(p, &r, &self.pk_seed, &self.pk_root, &msg_prime);
 
         let (md, idx_tree, idx_leaf) = split_digest(p, &digest);
@@ -792,37 +899,17 @@ impl SlhDsaPublicKey {
     }
 
     pub fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
-        let p = &self.params;
-        if signature.len() != p.sig_len() {
-            return false;
-        }
-        let mut msg_prime = Vec::with_capacity(2 + message.len());
-        msg_prime.push(0x00);
-        msg_prime.push(0x00);
-        msg_prime.extend_from_slice(message);
+        self.verify_with_context(message, &[], signature)
+    }
 
-        let r = &signature[..p.n];
-        let fors_len = p.k * (1 + p.a) * p.n;
-        let sig_fors = &signature[p.n..p.n + fors_len];
-        let sig_ht = &signature[p.n + fors_len..];
-
-        let digest = h_msg(p, r, &self.pk_seed, &self.pk_root, &msg_prime);
-        let (md, idx_tree, idx_leaf) = split_digest(p, &digest);
-
-        let mut fors_adrs = Adrs::default();
-        fors_adrs.set_tree(idx_tree);
-        fors_adrs.set_type_and_clear(ADRS_FORS_TREE);
-        fors_adrs.set_keypair(idx_leaf);
-
-        let pk_fors = fors_pk_from_sig(p, sig_fors, md, &self.pk_seed, &fors_adrs);
-        ht_verify(
-            p,
-            &pk_fors,
-            sig_ht,
+    pub fn verify_with_context(&self, message: &[u8], context: &[u8], signature: &[u8]) -> bool {
+        verify_pure_raw(
+            &self.params,
             &self.pk_seed,
-            idx_tree,
-            idx_leaf,
             &self.pk_root,
+            message,
+            context,
+            signature,
         )
     }
 
@@ -888,6 +975,40 @@ impl SlhDsaPublicKey {
             pk_root: raw[params.n..].to_vec(),
         })
     }
+}
+
+fn verify_pure_raw(
+    p: &Params,
+    pk_seed: &[u8],
+    pk_root: &[u8],
+    message: &[u8],
+    context: &[u8],
+    signature: &[u8],
+) -> bool {
+    if context.len() > 255 || signature.len() != p.sig_len() {
+        return false;
+    }
+    let mut msg_prime = Vec::with_capacity(2 + context.len() + message.len());
+    msg_prime.push(0x00);
+    msg_prime.push(context.len() as u8);
+    msg_prime.extend_from_slice(context);
+    msg_prime.extend_from_slice(message);
+
+    let r = &signature[..p.n];
+    let fors_len = p.k * (1 + p.a) * p.n;
+    let sig_fors = &signature[p.n..p.n + fors_len];
+    let sig_ht = &signature[p.n + fors_len..];
+
+    let digest = h_msg(p, r, pk_seed, pk_root, &msg_prime);
+    let (md, idx_tree, idx_leaf) = split_digest(p, &digest);
+
+    let mut fors_adrs = Adrs::default();
+    fors_adrs.set_tree(idx_tree);
+    fors_adrs.set_type_and_clear(ADRS_FORS_TREE);
+    fors_adrs.set_keypair(idx_leaf);
+
+    let pk_fors = fors_pk_from_sig(p, sig_fors, md, pk_seed, &fors_adrs);
+    ht_verify(p, &pk_fors, sig_ht, pk_seed, idx_tree, idx_leaf, pk_root)
 }
 
 fn split_digest<'a>(p: &Params, digest: &'a [u8]) -> (&'a [u8], u64, u32) {

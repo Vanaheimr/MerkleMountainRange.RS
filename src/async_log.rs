@@ -25,7 +25,9 @@ struct BarrierState {
 /// Asynchronous appender with bounded Tokio channel, batch flushing,
 /// backpressure, and watermark-based `flush()` barriers.
 pub struct AsyncSecureLog {
-    log: Arc<SecureLog>,
+    log: Mutex<Option<Arc<SecureLog>>>,
+    cached_entry_count: AtomicI64,
+    cached_mmr_size: AtomicI64,
     tx: Mutex<Option<mpsc::Sender<PendingAppend>>>,
     next_seq: Arc<AtomicI64>,
     barriers: Arc<Mutex<BarrierState>>,
@@ -119,8 +121,13 @@ impl AsyncSecureLog {
             }
         });
 
+        let init_entries = log.entry_count();
+        let init_size = log.mmr_size();
+
         Ok(Self {
-            log,
+            log: Mutex::new(Some(log)),
+            cached_entry_count: AtomicI64::new(init_entries),
+            cached_mmr_size: AtomicI64::new(init_size),
             tx: Mutex::new(Some(tx)),
             next_seq: Arc::new(AtomicI64::new(0)),
             barriers,
@@ -129,11 +136,23 @@ impl AsyncSecureLog {
     }
 
     pub fn entry_count(&self) -> i64 {
-        self.log.entry_count()
+        if let Some(ref log) = *self.log.lock().unwrap() {
+            let v = log.entry_count();
+            self.cached_entry_count.store(v, Ordering::SeqCst);
+            v
+        } else {
+            self.cached_entry_count.load(Ordering::SeqCst)
+        }
     }
 
     pub fn mmr_size(&self) -> i64 {
-        self.log.mmr_size()
+        if let Some(ref log) = *self.log.lock().unwrap() {
+            let v = log.mmr_size();
+            self.cached_mmr_size.store(v, Ordering::SeqCst);
+            v
+        } else {
+            self.cached_mmr_size.load(Ordering::SeqCst)
+        }
     }
 
     pub async fn enqueue(
@@ -189,6 +208,15 @@ impl AsyncSecureLog {
         let handle = self.worker.lock().unwrap().take();
         if let Some(h) = handle {
             let _ = h.await;
+        }
+        {
+            let mut log_guard = self.log.lock().unwrap();
+            if let Some(log) = log_guard.take() {
+                self.cached_entry_count
+                    .store(log.entry_count(), Ordering::SeqCst);
+                self.cached_mmr_size.store(log.mmr_size(), Ordering::SeqCst);
+                drop(log);
+            }
         }
         let mut st = self.barriers.lock().unwrap();
         st.pending_flushes.clear();

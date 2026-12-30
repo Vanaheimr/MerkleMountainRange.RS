@@ -35,6 +35,7 @@ pub use signing::local_signer::{
 };
 pub use signing::rfc3161::{Rfc3161TimestampClient, TsaVerifyResult, validate_certificate_chain};
 pub use signing::signed_snapshot::SignedSnapshot;
+pub use signing::slh_dsa::{SlhDsaKeyPair, SlhDsaParams, SlhDsaPublicKey};
 pub use signing::snapshot_record::SnapshotRecord;
 pub use signing::snapshot_signer::SnapshotSigner;
 pub use signing::snapshot_verifier::{SnapshotVerifier, VerificationResult, VerifyOptions};

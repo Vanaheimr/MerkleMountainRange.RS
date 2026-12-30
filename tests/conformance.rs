@@ -1145,3 +1145,89 @@ fn rfc4998_full_lifecycle_passthrough_and_tamper_detection() {
     .unwrap();
     assert!(!er_mono.verify(data, &ErsVerifyOptions::default()).0);
 }
+
+#[test]
+fn secure_log_writer_lock_prevents_concurrent_writers_and_allows_readers() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+
+    // 1. Open writer and append initial entries
+    let writer = SecureLog::open(dir).unwrap();
+    writer.append_str("entry-0", None).unwrap();
+    writer.append_str("entry-1", None).unwrap();
+
+    // 2. Second SecureLog::open on same directory MUST fail immediately with WouldBlock
+    match SecureLog::open(dir) {
+        Err(MmrError::Io(e)) => {
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock,
+                "expected WouldBlock, got: {e}"
+            );
+        }
+        Err(other) => panic!("expected Io(WouldBlock), got: {other:?}"),
+        Ok(_) => panic!("second concurrent SecureLog::open unexpectedly succeeded!"),
+    }
+
+    // 3. Read-only open MUST succeed while writer holds the exclusive lock!
+    {
+        let reader = SecureLog::open_read_only(dir, SecureLogOptions::default()).unwrap();
+        assert!(reader.is_read_only());
+        assert_eq!(reader.entry_count(), 2);
+        assert!(reader.verify_entry(0).unwrap());
+        assert!(reader.verify_entry(1).unwrap());
+        assert!(reader.verify_internal_consistency().unwrap());
+    }
+
+    // 4. Cross-process lock contention: spawning `vmmr append` fails cleanly while
+    //    `vmmr info` and `vmmr verify` succeed!
+    #[cfg(feature = "cli")]
+    {
+        let vmmr_bin = env!("CARGO_BIN_EXE_vmmr");
+        let dir_s = dir.to_str().unwrap();
+
+        let append_out = std::process::Command::new(vmmr_bin)
+            .args(["append", dir_s, "--data", "blocked-by-lock"])
+            .output()
+            .expect("spawn vmmr append");
+        assert_ne!(
+            append_out.status.code(),
+            Some(0),
+            "vmmr append must fail while parent holds writer lock"
+        );
+        let stderr = String::from_utf8_lossy(&append_out.stderr);
+        assert!(
+            stderr.to_lowercase().contains("lock"),
+            "expected lock error message, got stderr: {stderr}"
+        );
+
+        let info_out = std::process::Command::new(vmmr_bin)
+            .args(["info", dir_s, "--json"])
+            .output()
+            .expect("spawn vmmr info");
+        assert_eq!(
+            info_out.status.code(),
+            Some(0),
+            "vmmr info must succeed while writer holds lock: {}",
+            String::from_utf8_lossy(&info_out.stderr)
+        );
+
+        let verify_out = std::process::Command::new(vmmr_bin)
+            .args(["verify", dir_s, "--json"])
+            .output()
+            .expect("spawn vmmr verify");
+        assert_eq!(
+            verify_out.status.code(),
+            Some(0),
+            "vmmr verify must succeed while writer holds lock: {}",
+            String::from_utf8_lossy(&verify_out.stderr)
+        );
+    }
+
+    // 5. Dropping the writer releases the OS lock so a new SecureLog::open succeeds!
+    drop(writer);
+    let writer2 = SecureLog::open(dir).unwrap();
+    assert_eq!(writer2.entry_count(), 2);
+    writer2.append_str("entry-2-after-unlock", None).unwrap();
+    assert_eq!(writer2.entry_count(), 3);
+}

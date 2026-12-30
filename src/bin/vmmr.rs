@@ -12,9 +12,9 @@ use vanaheimr_mmr::signing::asn1::{MAX_UNTRUSTED_FILE_BYTES, read_file_bounded};
 use vanaheimr_mmr::{
     AppendOptions, ArchiveTimeStamp, ArchiveTimeStampChain, AsyncSecureLog, DefaultFrameFormat,
     ErsVerifyOptions, EvidenceRecord, FileMmrStore, InMemoryMmrStore, LocalSigner, LocalVerifier,
-    MerkleMountainRange, MmrError, MmrHasher, MmrPosition, Rfc3161TimestampClient,
-    RotatingSecureLog, SecureLog, SecureLogOptions, SegmentGenesisAnchor, Sha256MmrHasher,
-    SignedSnapshot, Snapshot, SnapshotRecord, SnapshotSigner, SnapshotVerifier,
+    MerkleMountainRange, MmrConsistencyProof, MmrError, MmrHasher, MmrInclusionProof, MmrPosition,
+    Rfc3161TimestampClient, RotatingSecureLog, SecureLog, SecureLogOptions, SegmentGenesisAnchor,
+    Sha256MmrHasher, SignedSnapshot, Snapshot, SnapshotRecord, SnapshotSigner, SnapshotVerifier,
     SoftwareLocalSigner, SoftwareLocalVerifier, VerifyOptions, compute_hybrid_preimage,
     fixed_time_eq,
 };
@@ -33,6 +33,15 @@ Subcommands:
 
   append DIR --data UTF8 [--producer ID --seq INT64] [--json]
                            append an entry to a SecureLog directory
+
+  prove DIR --leaf INDEX [--at-size SIZE] [--out FILE] [--json]
+                           generate an interchangeable VHRPRF01 inclusion proof (read-only)
+
+  prove DIR --consistency --from-size OLD_SIZE [--to-size NEW_SIZE] [--out FILE] [--json]
+                           generate an interchangeable VHRPRF01 consistency proof (read-only)
+
+  verify-proof PROOF.json [--root HEX] [--old-root HEX] [--new-root HEX] [--json]
+                           offline verification of a VHRPRF01 inclusion or consistency proof
 
   verify DIR [--recover] [--snapshot FILE] [--public-key PEM]
              [--tsa-trust PEM] [--signer-trust PEM] [--check-revocation]
@@ -100,6 +109,63 @@ struct AppendJsonResult {
     mmr_size: i64,
     leaf_count: i64,
     root: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct InclusionProofJson {
+    format: String,
+    #[serde(rename = "Type")]
+    proof_type: String,
+    leaf_index: i64,
+    leaf_position: i64,
+    mmr_size: i64,
+    root: String,
+    leaf_hash: String,
+    path: Vec<String>,
+    peaks: Vec<String>,
+    peak_index: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct ConsistencyProofJson {
+    format: String,
+    #[serde(rename = "Type")]
+    proof_type: String,
+    old_size: i64,
+    new_size: i64,
+    old_root: String,
+    new_root: String,
+    old_peaks: Vec<String>,
+    new_peaks: Vec<String>,
+    climb_hashes: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct VerifyInclusionProofJsonResult {
+    command: String,
+    #[serde(rename = "Type")]
+    proof_type: String,
+    verified: bool,
+    leaf_index: i64,
+    leaf_position: i64,
+    mmr_size: i64,
+    expected_root: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct VerifyConsistencyProofJsonResult {
+    command: String,
+    #[serde(rename = "Type")]
+    proof_type: String,
+    verified: bool,
+    old_size: i64,
+    new_size: i64,
+    old_root: String,
+    new_root: String,
 }
 
 #[derive(Serialize)]
@@ -223,6 +289,7 @@ fn is_bool_flag(s: &str) -> bool {
             | "--check-revocation"
             | "--standard-attrs"
             | "--recover"
+            | "--consistency"
             | "--help"
             | "-h"
     )
@@ -327,6 +394,8 @@ async fn async_main() -> ExitCode {
         "selftest" => run_selftest().await,
         "info" => run_info(&sub_args),
         "append" => run_append(&sub_args),
+        "prove" => run_prove(&sub_args),
+        "verify-proof" => run_verify_proof(&sub_args),
         "verify" => run_verify(&sub_args),
         "verify-chain" => run_verify_chain(&sub_args),
         "sign" => run_sign(&sub_args).await,
@@ -441,6 +510,276 @@ fn run_append(args: &[String]) -> Result<u8, MmrError> {
         );
     }
     Ok(0)
+}
+
+fn parse_i64_opt(name: &str, value: &str) -> Result<i64, MmrError> {
+    value
+        .parse::<i64>()
+        .map_err(|_| MmrError::InvalidArgument(format!("Invalid {name} integer: '{value}'")))
+}
+
+fn run_prove(args: &[String]) -> Result<u8, MmrError> {
+    let Some(dir) = positional(args, 0) else {
+        eprintln!(
+            "Usage:\n  vmmr prove DIR --leaf INDEX [--at-size SIZE] [--out FILE] [--json]\n  vmmr prove DIR --consistency --from-size OLD_SIZE [--to-size NEW_SIZE] [--out FILE] [--json]"
+        );
+        return Ok(2);
+    };
+    let consistency = has_flag(args, "--consistency");
+    let leaf_opt = get_opt(args, "--leaf");
+    let out_path = get_opt(args, "--out");
+    let json_flag = has_flag(args, "--json");
+    let quiet = has_flag(args, "--quiet");
+
+    if consistency && leaf_opt.is_some() {
+        return Err(MmrError::InvalidArgument(
+            "Cannot combine --consistency with --leaf.".into(),
+        ));
+    }
+
+    let log = SecureLog::open_read_only(dir, SecureLogOptions::default())?;
+
+    let rendered = if consistency {
+        let from_size = parse_i64_opt("--from-size", req_opt(args, "--from-size")?)?;
+        let to_size = match get_opt(args, "--to-size") {
+            Some(s) => parse_i64_opt("--to-size", s)?,
+            None => log.mmr_size(),
+        };
+        let proof = log.create_consistency_proof_between(from_size, to_size)?;
+        let old_root = log.compute_root_at(from_size)?;
+        let new_root = log.compute_root_at(to_size)?;
+        let payload = ConsistencyProofJson {
+            format: "VHRPRF01".into(),
+            proof_type: "consistency".into(),
+            old_size: proof.old_size,
+            new_size: proof.new_size,
+            old_root: hex::encode_upper(&old_root),
+            new_root: hex::encode_upper(&new_root),
+            old_peaks: proof.old_peaks.iter().map(hex::encode_upper).collect(),
+            new_peaks: proof.new_peaks.iter().map(hex::encode_upper).collect(),
+            climb_hashes: proof.climb_hashes.iter().map(hex::encode_upper).collect(),
+        };
+        serde_json::to_string_pretty(&payload).unwrap()
+    } else {
+        let leaf_str = leaf_opt.ok_or_else(|| {
+            MmrError::InvalidArgument(
+                "Missing required --leaf INDEX (or pass --consistency --from-size OLD_SIZE)."
+                    .into(),
+            )
+        })?;
+        let leaf_index = parse_i64_opt("--leaf", leaf_str)?;
+        let at_size = match get_opt(args, "--at-size") {
+            Some(s) => parse_i64_opt("--at-size", s)?,
+            None => log.mmr_size(),
+        };
+        let proof = log.create_inclusion_proof_at(leaf_index, at_size)?;
+        let root = log.compute_root_at(at_size)?;
+        let payload = InclusionProofJson {
+            format: "VHRPRF01".into(),
+            proof_type: "inclusion".into(),
+            leaf_index: proof.leaf_index,
+            leaf_position: proof.leaf_position,
+            mmr_size: proof.mmr_size,
+            root: hex::encode_upper(&root),
+            leaf_hash: hex::encode_upper(&proof.leaf_hash),
+            path: proof.path.iter().map(hex::encode_upper).collect(),
+            peaks: proof.peaks.iter().map(hex::encode_upper).collect(),
+            peak_index: proof.peak_index,
+        };
+        serde_json::to_string_pretty(&payload).unwrap()
+    };
+
+    if let Some(op) = out_path {
+        fs::write(op, &rendered)?;
+        if json_flag {
+            println!("{rendered}");
+        } else if !quiet {
+            eprintln!("Wrote VHRPRF01 proof to {op} ({} bytes)", rendered.len());
+        }
+    } else {
+        println!("{rendered}");
+    }
+    Ok(0)
+}
+
+fn decode_hex_array(obj: &Value, key: &str) -> Result<Vec<Vec<u8>>, MmrError> {
+    let arr = obj
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| MmrError::InvalidData(format!("Missing array field '{key}'")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let s = item.as_str().ok_or_else(|| {
+            MmrError::InvalidData(format!("Field '{key}[{idx}]' is not a hex string"))
+        })?;
+        let bytes = hex::decode(s)
+            .map_err(|e| MmrError::InvalidData(format!("Invalid hex in '{key}[{idx}]': {e}")))?;
+        out.push(bytes);
+    }
+    Ok(out)
+}
+
+fn decode_cli_hex(flag: &str, value: &str) -> Result<Vec<u8>, MmrError> {
+    hex::decode(value)
+        .map_err(|e| MmrError::InvalidArgument(format!("Invalid hex for {flag}: {e}")))
+}
+
+fn run_verify_proof(args: &[String]) -> Result<u8, MmrError> {
+    let Some(proof_path) = positional(args, 0) else {
+        eprintln!(
+            "Usage: vmmr verify-proof PROOF.json [--root HEX] [--old-root HEX] [--new-root HEX] [--json]"
+        );
+        return Ok(2);
+    };
+    let json = has_flag(args, "--json");
+    let quiet = has_flag(args, "--quiet");
+
+    let raw = read_file_bounded(proof_path, MAX_UNTRUSTED_FILE_BYTES)?;
+    let doc: Value = serde_json::from_slice(&raw)
+        .map_err(|e| MmrError::InvalidData(format!("Invalid proof JSON: {e}")))?;
+
+    let format = doc
+        .get("Format")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MmrError::InvalidData("Missing proof 'Format' field.".into()))?;
+    if format != "VHRPRF01" {
+        return Err(MmrError::InvalidData(format!(
+            "Unsupported proof format '{format}' (expected 'VHRPRF01')."
+        )));
+    }
+
+    let proof_type = doc
+        .get("Type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MmrError::InvalidData("Missing proof 'Type' field.".into()))?;
+
+    let hasher = Sha256MmrHasher;
+    match proof_type {
+        "inclusion" => {
+            let leaf_index = doc
+                .get("LeafIndex")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| MmrError::InvalidData("Missing 'LeafIndex'.".into()))?;
+            let leaf_position = doc
+                .get("LeafPosition")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| MmrError::InvalidData("Missing 'LeafPosition'.".into()))?;
+            let mmr_size = doc
+                .get("MmrSize")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| MmrError::InvalidData("Missing 'MmrSize'.".into()))?;
+            let peak_index = doc
+                .get("PeakIndex")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| MmrError::InvalidData("Missing 'PeakIndex'.".into()))?
+                as usize;
+            let leaf_hash = decode_hex_field(&doc, "LeafHash")?;
+            let path = decode_hex_array(&doc, "Path")?;
+            let peaks = decode_hex_array(&doc, "Peaks")?;
+
+            let expected_root = match get_opt(args, "--root") {
+                Some(h) => decode_cli_hex("--root", h)?,
+                None => decode_hex_field(&doc, "Root")?,
+            };
+
+            let proof = MmrInclusionProof {
+                leaf_index,
+                leaf_position,
+                mmr_size,
+                leaf_hash,
+                path,
+                peaks,
+                peak_index,
+            };
+            let verified =
+                MerkleMountainRange::verify_inclusion_proof(&hasher, &proof, &expected_root);
+            let root_hex = hex::encode_upper(&expected_root);
+
+            if json {
+                let out = VerifyInclusionProofJsonResult {
+                    command: "verify-proof".into(),
+                    proof_type: "inclusion".into(),
+                    verified,
+                    leaf_index,
+                    leaf_position,
+                    mmr_size,
+                    expected_root: root_hex,
+                };
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            } else if !quiet {
+                eprintln!(
+                    "Inclusion proof (leaf {leaf_index}, pos {leaf_position}, size {mmr_size}, root {root_hex}): {}",
+                    if verified {
+                        "VERIFIED OK"
+                    } else {
+                        "VERIFICATION FAILED"
+                    }
+                );
+            }
+            Ok(if verified { 0 } else { 1 })
+        }
+        "consistency" => {
+            let old_size = doc
+                .get("OldSize")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| MmrError::InvalidData("Missing 'OldSize'.".into()))?;
+            let new_size = doc
+                .get("NewSize")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| MmrError::InvalidData("Missing 'NewSize'.".into()))?;
+            let old_peaks = decode_hex_array(&doc, "OldPeaks")?;
+            let new_peaks = decode_hex_array(&doc, "NewPeaks")?;
+            let climb_hashes = decode_hex_array(&doc, "ClimbHashes")?;
+
+            let old_root = match get_opt(args, "--old-root") {
+                Some(h) => decode_cli_hex("--old-root", h)?,
+                None => decode_hex_field(&doc, "OldRoot")?,
+            };
+            let new_root = match get_opt(args, "--new-root") {
+                Some(h) => decode_cli_hex("--new-root", h)?,
+                None => decode_hex_field(&doc, "NewRoot")?,
+            };
+
+            let proof = MmrConsistencyProof {
+                old_size,
+                new_size,
+                old_peaks,
+                new_peaks,
+                climb_hashes,
+            };
+            let verified = MerkleMountainRange::verify_consistency_proof(
+                &hasher, &proof, &old_root, &new_root,
+            );
+            let old_root_hex = hex::encode_upper(&old_root);
+            let new_root_hex = hex::encode_upper(&new_root);
+
+            if json {
+                let out = VerifyConsistencyProofJsonResult {
+                    command: "verify-proof".into(),
+                    proof_type: "consistency".into(),
+                    verified,
+                    old_size,
+                    new_size,
+                    old_root: old_root_hex,
+                    new_root: new_root_hex,
+                };
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            } else if !quiet {
+                eprintln!(
+                    "Consistency proof ({old_size} -> {new_size}): {}",
+                    if verified {
+                        "VERIFIED OK"
+                    } else {
+                        "VERIFICATION FAILED"
+                    }
+                );
+            }
+            Ok(if verified { 0 } else { 1 })
+        }
+        other => Err(MmrError::InvalidData(format!(
+            "Unsupported proof type '{other}' (expected 'inclusion' or 'consistency')."
+        ))),
+    }
 }
 
 fn run_verify_chain(args: &[String]) -> Result<u8, MmrError> {
