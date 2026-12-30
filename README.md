@@ -1,5 +1,9 @@
 # Merkle Mountain Range for Rust
 
+[![CI](https://github.com/Vanaheimr/MerkleMountainRange.RS/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanaheimr/MerkleMountainRange.RS/actions/workflows/ci.yml)
+[![Nightly](https://github.com/Vanaheimr/MerkleMountainRange.RS/actions/workflows/nightly.yml/badge.svg)](https://github.com/Vanaheimr/MerkleMountainRange.RS/actions/workflows/nightly.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
 Wire-format compatible Rust port of [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET) for tamper-evident append-only logs.
 
 ## Features
