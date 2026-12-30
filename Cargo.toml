@@ -1,0 +1,47 @@
+[package]
+name = "vanaheimr-mmr"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["GraphDefined GmbH"]
+description = "Append-only Merkle Mountain Range (MMR) library and CLI for tamper-evident logs with crash recovery, segment rotation, ECDSA/EdDSA/PQC snapshot signing, RFC 3161 timestamping, and RFC 4998 Evidence Records."
+keywords = ["mmr", "merkle", "audit-log", "pqc", "rfc4998"]
+categories = ["cryptography", "data-structures"]
+
+[lib]
+name = "vanaheimr_mmr"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vmmr"
+path = "src/bin/vmmr.rs"
+
+[dependencies]
+thiserror = "2.0"
+subtle = "2.6"
+hex = "0.4"
+base64 = "0.23"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+sha3 = "0.12"
+p256 = { version = "0.14", features = ["ecdsa", "pem", "pkcs8", "getrandom"] }
+p384 = { version = "0.14", features = ["ecdsa", "pem", "pkcs8", "getrandom"] }
+p521 = { version = "0.14", features = ["ecdsa", "pem", "pkcs8", "getrandom"] }
+ed25519-dalek = { version = "3.0", features = ["pem", "pkcs8", "rand_core"] }
+ed448-goldilocks-plus = { version = "0.18", features = ["std", "signing", "pkcs8"] }
+ml-dsa = { version = "0.1", features = ["alloc", "getrandom", "pkcs8"] }
+rsa = { version = "0.10", features = ["std", "encoding", "pkcs1v15"] }
+pkcs8 = { version = "0.11", features = ["pem", "alloc"] }
+spki = { version = "0.8", features = ["pem", "alloc"] }
+der = { version = "0.8", features = ["pem", "alloc"] }
+signature = "3.0"
+getrandom = "0.4"
+rand_core = "0.10"
+x509-parser = "0.18"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+tempfile = "3"

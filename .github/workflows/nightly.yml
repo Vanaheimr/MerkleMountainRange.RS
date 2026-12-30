@@ -1,0 +1,49 @@
+name: Nightly
+
+on:
+  schedule:
+    # Run daily at 03:00 UTC
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nightly:
+    name: Nightly Full Suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Build (Debug & Release)
+        run: |
+          cargo build --all-targets
+          cargo build --release --all-targets
+
+      - name: Run full test suite (Release)
+        run: cargo test --release -- --nocapture
+
+      - name: Run CLI self-tests
+        run: cargo run --release --bin vmmr -- selftest
+
+      - name: Package crate (dry run)
+        run: cargo package --allow-dirty --no-verify

@@ -1,0 +1,20 @@
+# Merkle Mountain Range for Rust
+
+Wire-format compatible Rust port of [Vanaheimr/MerkleMountainRange.NET](https://github.com/Vanaheimr/MerkleMountainRange.NET) for tamper-evident append-only logs.
+
+## Features
+
+- **MMR Core**: 1-based canonical post-order positions (`MmrPosition`), SHA-256 4-tag domain separation (`0x00` Leaf, `0x01` Internal, `0x02` Bag, `0x03` Root), `InMemoryMmrStore`, `FileMmrStore` (`VHRMMR01`) with crash-truncation of incomplete peak rollups, inclusion proofs (current & historical), and consistency proofs.
+- **SecureLog & RotatingSecureLog**: `VHRLOG01` preamble with extensible `FrameFormat` registry, legacy preamble-less log compatibility, 3-file (+ `producers.idx`) power-loss recovery, bounded FIFO `ReplayProtectionStore`, and segmented `RotatingSecureLog` (`VHRSEG01` genesis anchors).
+- **AsyncSecureLog**: Bounded Tokio channel with batch flushing, backpressure, and contiguous watermark-based `flush()` barriers.
+- **Snapshot Signing & Verification**: Canonical `VHRSNAP2` (and V1 reader) + `VHRSGN01` envelope, ECDSA (P-256/384/521), Ed25519, Ed448, FIPS 204 ML-DSA-44/65/87, FIPS 205 SLH-DSA-SHA2-128s/f/192s/f/256s/f, signer certificate lifetime/key-binding/chain validation, and RFC 3161 trusted timestamping.
+- **RFC 4998 ERS**: `EvidenceRecord` with DER IMPLICIT tagging, §5.1 time-stamp renewal, §5.2 hash-tree renewal, monotonicity and renewal-before-expiry checks.
+- **CLI (`vmmr`)**: `selftest`, `info`, `verify`, `sign`, `verify-snapshot`, `keygen`, `ers` with `--json`, `--quiet`, `--verbose` flags.
+
+## Build & Test
+
+```bash
+cargo build --release
+cargo test
+cargo run --release --bin vmmr -- selftest
+```
